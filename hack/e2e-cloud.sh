@@ -10,6 +10,10 @@
 #                    m7i.4xlarge control plane node and four spot workers spread across three zones, with API and
 #                    SSH access limited to E2E_ADMIN_ACCESS. It stops if the state store already has a cluster by
 #                    that name, but that's a check rather than a lock, so every run needs a RUN_ID of its own.
+#   deploy           Point the cluster's kube-router DaemonSet at KUBE_ROUTER_IMAGE by digest, add
+#                    --use-nftables-for-netpol=true for nftables, and wait until every kube-router pod is Ready and
+#                    runs that digest. It records what it deployed in <work dir>/image.json, and running it again
+#                    doesn't add the flag twice.
 #   down             Delete the cluster with kubetest2 kops --down, or with kops itself if that fails, and fail if
 #                    the cluster may still exist. It's fine to run when there's no cluster, so CI always runs it.
 #
@@ -44,9 +48,15 @@
 #                                               (default: v1.36.7)
 #   KOPS_STATE_STORE      s3://bucket           (default: s3://kube-router-kops-state-696277998595, the CI
 #                                               account's)
+#   KUBE_ROUTER_IMAGE     repo:tag | repo@sha256:digest
+#                                               What deploy runs. A tag has to be on Docker Hub, and deploy looks it
+#                                               up once and uses its digest, while a digest can be from any registry
+#                                               and gets used as is (default: cloudnativelabs/kube-router-git:master,
+#                                               which kube-router's CI pushes on every merge)
 #
 # KOPS_DISCOVERY_STORE is always empty, whatever you set it to, since pipeline clusters don't have an OIDC discovery
 # store, and the kubetest2 kops deployer creates a public bucket for one on every run when the variable is unset.
+# KUBECACHEDIR always points into the work dir, so that kubectl's cache stays out of ~/.kube.
 #
 # A local run against the CI account uses the pipeline's own role, a RUN_ID of its own, and one kubeconfig per
 # backend, and runs each subcommand something like the following:
@@ -54,10 +64,11 @@
 #   export BACKEND=nftables RUN_ID=alice-1
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh install-tools
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh up
+#   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh deploy
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh down
 #
-# install-tools needs go, git, and curl, up also needs ssh-keygen for the cluster's SSH key, and nothing needs sudo,
-# since every tool lands in the work dir.
+# install-tools needs go, git, and curl, up also needs ssh-keygen for the cluster's SSH key, deploy needs curl, jq,
+# and kubectl, and nothing needs sudo, since every tool we install lands in the work dir.
 
 set -euo pipefail
 
@@ -86,6 +97,8 @@ export KOPS_STATE_STORE="${KOPS_STATE_STORE:-s3://kube-router-kops-state-6962779
 # Set but empty, since the kubetest2 kops deployer creates a discovery bucket when the variable is unset, and passes
 # any other value to kops create cluster as a discovery store
 export KOPS_DISCOVERY_STORE=""
+KUBE_ROUTER_IMAGE="${KUBE_ROUTER_IMAGE:-cloudnativelabs/kube-router-git:master}"
+NFTABLES_FLAG="--use-nftables-for-netpol=true"
 
 E2E_WORK_DIR="${E2E_WORK_DIR:-${REPO_ROOT}/_output/e2e-cloud/${RUN_ID}-${BACKEND}}"
 [[ "${E2E_WORK_DIR}" == /* ]] || E2E_WORK_DIR="${PWD}/${E2E_WORK_DIR}"
@@ -94,6 +107,10 @@ LOG_DIR="${E2E_WORK_DIR}/logs"
 # We always set KUBECONFIG, so that nothing we run falls back to ~/.kube/config
 export KUBECONFIG="${KUBECONFIG:-${E2E_WORK_DIR}/kubeconfig}"
 [[ "${KUBECONFIG}" == /* ]] || KUBECONFIG="${PWD}/${KUBECONFIG}"
+# kubectl caches API discovery and responses under ~/.kube/cache unless this says otherwise
+export KUBECACHEDIR="${E2E_WORK_DIR}/kube-cache"
+# What deploy deployed, for collect's summary.json
+IMAGE_FILE="${E2E_WORK_DIR}/image.json"
 # kubetest2 writes to ./_artifacts and ./_rundir unless these say otherwise
 export ARTIFACTS="${E2E_WORK_DIR}/artifacts"
 export KUBETEST2_RUN_DIR="${E2E_WORK_DIR}/rundir"
@@ -259,6 +276,90 @@ provider() {
         die "PROVIDER '${PROVIDER}' doesn't implement $1"
     fi
     "${fn}"
+}
+
+# kctl runs kubectl against our cluster's context, which kops names after the cluster, so that a KUBECONFIG for the
+# other backend's cluster fails rather than getting deployed to, and with a timeout, since kubectl has none by default
+kctl() {
+    kubectl --context="${CLUSTER_NAME}" --request-timeout=1m "$@"
+}
+
+# resolve_image sets DEPLOY_IMAGE to KUBE_ROUTER_IMAGE by digest, so that every node runs the same image even if the
+# tag moves. We look tags up with a HEAD request, which Docker Hub doesn't count against its pull rate limit, so that
+# we don't need crane or a Docker daemon.
+resolve_image() {
+    local image="${KUBE_ROUTER_IMAGE}"
+    if [[ "${image}" =~ ^[a-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]]; then
+        DEPLOY_IMAGE="${image}"
+        return
+    fi
+    # Docker Hub namespaces have no dots, so this also turns away other registries' hosts
+    if [[ ! "${image}" =~ ^(docker\.io/)?([a-z0-9_-]+/[a-z0-9._/-]+):([A-Za-z0-9_.-]+)$ ]]; then
+        die "KUBE_ROUTER_IMAGE has to be a Docker Hub <repo>:<tag>, or <repo>@sha256:<digest> from any registry," \
+            "got '${image}'"
+    fi
+    local repo="${BASH_REMATCH[2]}" tag="${BASH_REMATCH[3]}" token digest
+    token="$(curl -fsS --retry 3 \
+        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull" | jq -r .token)" ||
+        die "Couldn't get a Docker Hub token for ${repo}, see the error above"
+    # We accept an image index first, so that a multi-arch tag gives us the digest every architecture shares
+    local accept="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+    accept+=", application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+    digest="$(curl -fsSI --retry 3 -H "Authorization: Bearer ${token}" -H "Accept: ${accept}" \
+        "https://registry-1.docker.io/v2/${repo}/manifests/${tag}" |
+        awk 'tolower($1) == "docker-content-digest:" { print $2 }' | tr -d '\r')" ||
+        die "Couldn't look up ${repo}:${tag} on Docker Hub, see the error above"
+    if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        die "Docker Hub didn't return a sha256 digest for ${repo}:${tag}, got '${digest}'"
+    fi
+    DEPLOY_IMAGE="docker.io/${repo}@${digest}"
+    log "${image} is ${DEPLOY_IMAGE}"
+}
+
+# wait_for_kube_router waits for kube-router's rollout, then checks every pod's image and args itself, so that the
+# suite only ever runs against DEPLOY_IMAGE on BACKEND
+wait_for_kube_router() {
+    local wait=10m
+    # A request timeout also cuts off watches, so this one outlasts --timeout and only bounds the read rollout status
+    # makes before it starts watching
+    if ! kctl -n kube-system rollout status daemonset/kube-router --timeout="${wait}" --request-timeout=11m; then
+        kctl -n kube-system get pods -l k8s-app=kube-router -o wide || true
+        die "kube-router didn't finish rolling out on ${CLUSTER_NAME} within ${wait}, see the pods above"
+    fi
+    local desired pods pod gone ready image args problem checked=0 bad=0
+    desired="$(kctl -n kube-system get daemonset kube-router -o jsonpath='{.status.desiredNumberScheduled}')"
+    # We check the pod's spec rather than its imageID, since containerd reports whichever digest it first pulled the
+    # same image by, which can be an index we never asked for
+    local template='{range .items[*]}{.metadata.name}|{.metadata.deletionTimestamp}'
+    template+='|{.status.conditions[?(@.type=="Ready")].status}'
+    template+='|{.spec.containers[?(@.name=="kube-router")].image}'
+    template+='|{.spec.containers[?(@.name=="kube-router")].args}{"\n"}{end}'
+    pods="$(kctl -n kube-system get pods -l k8s-app=kube-router -o jsonpath="${template}")"
+    while IFS='|' read -r pod gone ready image args; do
+        # A pod from before the rollout can take a moment to go away
+        [[ -n "${pod}" && -z "${gone}" ]] || continue
+        ((++checked))
+        problem=""
+        if [[ "${ready}" != True ]]; then
+            problem="isn't Ready"
+        elif [[ "${image}" != "${DEPLOY_IMAGE}" ]]; then
+            problem="runs '${image}'"
+        elif [[ "${BACKEND}" == nftables && "${args}" != *"\"${NFTABLES_FLAG}\""* ]]; then
+            problem="runs kube-router without ${NFTABLES_FLAG}"
+        elif [[ "${BACKEND}" == iptables && "${args}" == *"\"${NFTABLES_FLAG}\""* ]]; then
+            problem="runs kube-router with ${NFTABLES_FLAG}"
+        fi
+        if [[ -n "${problem}" ]]; then
+            echo "${pod} ${problem}" >&2
+            ((++bad))
+        fi
+    done <<< "${pods}"
+    if ((bad > 0 || checked != desired)); then
+        kctl -n kube-system get pods -l k8s-app=kube-router -o wide || true
+        die "Expected ${desired} kube-router pods that are Ready and run ${DEPLOY_IMAGE} for ${BACKEND}, but" \
+            "${bad} of the ${checked} we found aren't, see above"
+    fi
+    log "All ${checked} kube-router pods on ${CLUSTER_NAME} are Ready and run ${DEPLOY_IMAGE}, for ${BACKEND}"
 }
 
 # ---------------------------------------------------------------------------
@@ -507,6 +608,30 @@ provider_kops_down() {
     log "${CLUSTER_NAME} is gone"
 }
 
+# provider_kops_deploy points the DaemonSet from kops's networking.kuberouter addon at DEPLOY_IMAGE, its install-cni
+# init container included so that nodes only pull the one image, and adds the nftables flag unless it's already there.
+# The test ops fail the patch if a kops bump moves those containers. The patch leaves the addon version kops-channels
+# recorded on kube-system alone, so it skips the addon on its next pass rather than re-applying it over the patch
+# (channels/pkg/channels/addon.go in kops).
+provider_kops_deploy() {
+    local args flag=""
+    args="$(kctl -n kube-system get daemonset kube-router -o jsonpath='{.spec.template.spec.containers[0].args}')" ||
+        die "Couldn't read the kube-router DaemonSet on ${CLUSTER_NAME}, see kubectl's error above"
+    if [[ "${BACKEND}" == nftables && "${args}" != *"\"${NFTABLES_FLAG}\""* ]]; then
+        flag="${NFTABLES_FLAG}"
+    fi
+    local patch
+    patch="$(jq -nc --arg image "${DEPLOY_IMAGE}" --arg flag "${flag}" '"/spec/template/spec" as $t | [
+        {op: "test", path: "\($t)/containers/0/name", value: "kube-router"},
+        {op: "test", path: "\($t)/initContainers/0/name", value: "install-cni"},
+        {op: "replace", path: "\($t)/containers/0/image", value: $image},
+        {op: "replace", path: "\($t)/initContainers/0/image", value: $image}
+    ] + if $flag == "" then [] else [{op: "add", path: "\($t)/containers/0/args/-", value: $flag}] end')"
+    if ! kctl -n kube-system patch daemonset kube-router --type=json -p "${patch}"; then
+        die "Couldn't patch the kube-router DaemonSet on ${CLUSTER_NAME}, see kubectl's error above"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Subcommand implementations
 # ---------------------------------------------------------------------------
@@ -517,6 +642,17 @@ cmd_install_tools() {
 cmd_up() {
     require_run_id
     provider up
+}
+
+cmd_deploy() {
+    require_run_id
+    resolve_image
+    log "Deploying ${DEPLOY_IMAGE} to ${CLUSTER_NAME}"
+    provider deploy
+    # We record it as soon as the cluster has it, so that a deploy that fails later still says what it tried
+    jq -n --arg requested "${KUBE_ROUTER_IMAGE}" --arg image "${DEPLOY_IMAGE}" \
+        '{requested: $requested, image: $image, digest: ($image | sub("^.*@"; ""))}' > "${IMAGE_FILE}"
+    wait_for_kube_router
 }
 
 cmd_down() {
@@ -532,10 +668,11 @@ SUBCOMMAND="${1:-}"
 case "${SUBCOMMAND}" in
     install-tools) run_phase install-tools ;;
     up) run_phase up ;;
+    deploy) run_phase deploy ;;
     down) run_phase down ;;
     *)
         echo "Unknown subcommand: '${SUBCOMMAND}'" >&2
-        echo "Usage: $0 {install-tools|up|down}" >&2
+        echo "Usage: $0 {install-tools|up|deploy|down}" >&2
         exit 1
         ;;
 esac
