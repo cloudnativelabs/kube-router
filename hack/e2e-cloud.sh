@@ -127,8 +127,8 @@ die() {
     exit 1
 }
 
-# validate_names checks BACKEND and RUN_ID, which the work dir's path and the cluster's DNS name are built from
-validate_names() {
+validate_config() {
+    # The work dir's path and the cluster's DNS name are built from these two
     case "${BACKEND}" in
         iptables | nftables) ;;
         *) die "Unknown BACKEND '${BACKEND}', expected iptables or nftables" ;;
@@ -136,71 +136,16 @@ validate_names() {
     if [[ ! "${RUN_ID}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
         die "RUN_ID '${RUN_ID}' can only have lowercase letters, digits, and dashes, and no dash at either end"
     fi
-}
-
-validate_config() {
-    validate_names
-    case "${PROVIDER}" in
-        kops) ;;
-        *) die "Unknown PROVIDER '${PROVIDER}', expected kops" ;;
-    esac
-    case "${E2E_QUIET}" in
-        true | false) ;;
-        *) die "E2E_QUIET has to be true or false, got '${E2E_QUIET}'" ;;
-    esac
-    # With a list, kops could write the cluster's credentials into any of its files, ~/.kube/config included
-    if [[ "${KUBECONFIG}" == *:* ]]; then
-        die "KUBECONFIG has to be a single file, got '${KUBECONFIG}'"
-    fi
+    # With a list, kops could write the cluster's credentials into any of its files, ~/.kube/config included, and
     # kubetest2 splits its --env values on commas, so kops would get a different KUBECONFIG than ours
-    if [[ "${KUBECONFIG}" == *,* ]]; then
-        die "KUBECONFIG can't have a comma in it, got '${KUBECONFIG}'"
+    if [[ "${KUBECONFIG}" == *[:,]* ]]; then
+        die "KUBECONFIG has to be a single file with no comma in its path, got '${KUBECONFIG}'"
     fi
-    # client-go finds the default kubeconfig under HOME, and would look in the current directory without it
-    [[ -n "${HOME:-}" ]] || die "HOME has to be set, since kops finds the default kubeconfig under it"
-    # kops writes the cluster's admin credentials into KUBECONFIG, and down removes them, so it can't be the file
-    # everything else on this machine uses, under any name. -ef also catches a hard link.
-    local kubeconfig default="${HOME}/.kube/config"
-    kubeconfig="$(canonical_path "${KUBECONFIG}")" || die "KUBECONFIG has a symlink loop in it, got '${KUBECONFIG}'"
-    if [[ "${KUBECONFIG}" -ef "${default}" || "${kubeconfig}" == "$(canonical_path "${default}")" ]]; then
+    # kops writes the cluster's admin credentials into KUBECONFIG and down removes them, so it can't be the file
+    # everything else on this machine uses, and -ef also catches a link to it
+    if [[ "${KUBECONFIG}" == "${HOME}/.kube/config" || "${KUBECONFIG}" -ef "${HOME}/.kube/config" ]]; then
         die "KUBECONFIG can't be your default kubeconfig (~/.kube/config), so give the run a file of its own"
     fi
-    # Whenever client-go loads a kubeconfig, KUBECONFIG or not, it copies ~/.kube/.kubeconfig to ~/.kube/config if only
-    # the old one exists (both checked with stat, which follows symlinks), so we don't run kops while that's the case
-    if [[ ! -e "${default}" && -e "${HOME}/.kube/.kubeconfig" ]]; then
-        die "Move or remove ~/.kube/.kubeconfig first, since kops would copy it to ~/.kube/config"
-    fi
-}
-
-# canonical_path prints an absolute path with every symlink along it resolved, a dangling last one included, and any
-# parts that don't exist yet kept as they are, like GNU realpath -m (which macOS doesn't have)
-canonical_path() {
-    local rest="$1" resolved="" part hops=0
-    [[ "${rest}" == /* ]] || rest="${PWD}/${rest}"
-    while [[ -n "${rest}" ]]; do
-        part="${rest%%/*}"
-        if [[ "${rest}" == */* ]]; then
-            rest="${rest#*/}"
-        else
-            rest=""
-        fi
-        case "${part}" in
-            "" | .) ;;
-            ..) resolved="${resolved%/*}" ;;
-            *)
-                if [[ -L "${resolved}/${part}" ]]; then
-                    # Linux's own limit, so that a symlink loop fails rather than spinning
-                    ((++hops <= 40)) || return 1
-                    part="$(readlink "${resolved}/${part}")" || return 1
-                    [[ "${part}" == /* ]] && resolved=""
-                    rest="${part}/${rest}"
-                else
-                    resolved="${resolved}/${part}"
-                fi
-                ;;
-        esac
-    done
-    echo "${resolved:-/}"
 }
 
 # require_run_id stops up and down from using the "local" default, since two runs that share a name delete each
@@ -212,13 +157,9 @@ require_run_id() {
     fi
 }
 
-# is_ipv4 succeeds for a dotted quad with every octet from 0 to 255 and no leading zeros
+# is_ipv4 succeeds for a dotted quad, and kops rejects an octet over 255 itself
 is_ipv4() {
-    local re="(0|[1-9][0-9]{0,2})" octet
-    [[ "$1" =~ ^${re}\.${re}\.${re}\.${re}$ ]] || return 1
-    for octet in "${BASH_REMATCH[@]:1}"; do
-        ((octet <= 255)) || return 1
-    done
+    [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]
 }
 
 # run_phase runs a subcommand's cmd_ function. In quiet mode its output goes to a log under the work dir instead, and
@@ -230,34 +171,23 @@ run_phase() {
         "${fn}"
         return
     fi
-    # Until BACKEND and RUN_ID check out, we have neither a safe log path nor a cluster name to print, and we don't
-    # say what's wrong with them here, since this output may be public
-    if ! (validate_names) > /dev/null 2>&1; then
-        log "${phase} FAILED, since BACKEND or RUN_ID isn't valid"
+    # The log's path is built from BACKEND and RUN_ID, so we check them before opening it, and only say what's wrong
+    # outside quiet mode, since this output may be public
+    if ! (validate_config) > /dev/null 2>&1; then
+        log "${phase} FAILED, since BACKEND, RUN_ID, or KUBECONFIG isn't valid (E2E_QUIET=false says why)"
         return 1
     fi
     local logfile="${LOG_DIR}/${phase}.log" start=${SECONDS} rc
     log "${phase} for ${CLUSTER_NAME}, logging to ${logfile#"${REPO_ROOT}/"}"
-    if ! mkdir -p "${LOG_DIR}" 2> /dev/null; then
-        log "${phase} FAILED, since its log directory couldn't be created"
-        return 1
-    fi
-    # We open the log exactly once, on fd 3, with the shell's own error (which has the full path in it) thrown away.
-    # >| truncates even under noclobber, and command keeps a failed exec from exiting the shell in POSIX mode.
-    if ! { command exec 3>| "${logfile}"; } 2> /dev/null; then
-        log "${phase} FAILED, since its log couldn't be opened"
-        return 1
-    fi
+    mkdir -p "${LOG_DIR}"
     # Bash ignores errexit inside anything run as a condition, so we run the phase in a subshell of its own rather
-    # than under "|| rc=$?". The phase only gets the log as stdout and stderr, not fd 3 itself.
+    # than under "|| rc=$?"
     set +e
     (
         set -e
-        validate_config
         "${fn}"
-    ) >&3 2>&3 3>&-
+    ) > "${logfile}" 2>&1
     rc=$?
-    exec 3>&-
     set -e
     local took="$(((SECONDS - start) / 60))m$(((SECONDS - start) % 60))s"
     if ((rc == 0)); then
@@ -320,16 +250,16 @@ resolve_image() {
 # suite only ever runs against DEPLOY_IMAGE on BACKEND
 wait_for_kube_router() {
     local wait=10m
-    # A request timeout also cuts off watches, so this one outlasts --timeout and only bounds the read rollout status
-    # makes before it starts watching
+    # kctl's 1m request timeout would cut off a healthy watch, so this one outlasts --timeout while still bounding a
+    # stalled request
     if ! kctl -n kube-system rollout status daemonset/kube-router --timeout="${wait}" --request-timeout=11m; then
         kctl -n kube-system get pods -l k8s-app=kube-router -o wide || true
         die "kube-router didn't finish rolling out on ${CLUSTER_NAME} within ${wait}, see the pods above"
     fi
     local desired pods pod gone ready image args problem checked=0 bad=0
     desired="$(kctl -n kube-system get daemonset kube-router -o jsonpath='{.status.desiredNumberScheduled}')"
-    # We check the pod's spec rather than its imageID, since containerd reports whichever digest it first pulled the
-    # same image by, which can be an index we never asked for
+    # We check the pod's spec rather than its imageID, since containerd can report a different cached digest for the
+    # same image, such as an index we never asked for
     local template='{range .items[*]}{.metadata.name}|{.metadata.deletionTimestamp}'
     template+='|{.status.conditions[?(@.type=="Ready")].status}'
     template+='|{.spec.containers[?(@.name=="kube-router")].image}'
@@ -391,7 +321,7 @@ kops_install_binary() {
         else
             got="$(shasum -a 256 "${kops}.download" | awk '{print $1}')"
         fi
-        if [[ -z "${want}" || "${want}" != "${got}" ]]; then
+        if [[ "${want}" != "${got}" ]]; then
             die "Checksum mismatch for ${url}: want '${want}', got '${got}'"
         fi
         chmod +x "${kops}.download"
@@ -471,13 +401,11 @@ kops_check_up_config() {
     if [[ -n "${E2E_ADMIN_ACCESS}" ]] && ! is_ipv4 "${E2E_ADMIN_ACCESS%/32}"; then
         die "E2E_ADMIN_ACCESS has to be one IPv4 address, with or without /32, got '${E2E_ADMIN_ACCESS}'"
     fi
-    # Up to nine digits and no leading zeros, so that Bash's arithmetic can't wrap or read one as octal
-    local n="(0|[1-9][0-9]{0,8})"
-    if [[ ! "${KUBERNETES_VERSION}" =~ ^v${n}\.${n}\.${n}$ ]]; then
+    if [[ ! "${KUBERNETES_VERSION}" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
         die "KUBERNETES_VERSION has to look like vX.Y.Z, got '${KUBERNETES_VERSION}'"
     fi
     local k8s_major="${BASH_REMATCH[1]}" k8s_minor="${BASH_REMATCH[2]}"
-    if [[ ! "${KOPS_VERSION}" =~ ^v${n}\.${n}\. ]]; then
+    if [[ ! "${KOPS_VERSION}" =~ ^v([0-9]+)\.([0-9]+)\. ]]; then
         die "KOPS_VERSION has to look like vX.Y.Z, got '${KOPS_VERSION}'"
     fi
     # The deployer turns off kops's own check for a Kubernetes release newer than kops, so we make it here
@@ -507,10 +435,7 @@ kops_kubetest2() {
         spec.mixedInstancesPolicy.onDemandAboveBase=0
         spec.mixedInstancesPolicy.spotAllocationStrategy=capacity-optimized
     )
-    local tmp="${E2E_WORK_DIR}/tmp"
-    # Bash ignores errexit in anything run as a condition, which is how our callers run us
-    mkdir -p "${tmp}" || return
-    TMPDIR="${tmp}" kubetest2 kops -v=2 \
+    TMPDIR="${E2E_WORK_DIR}/tmp" kubetest2 kops -v=2 \
         --cloud-provider=aws \
         --cluster-name="${CLUSTER_NAME}" \
         --kops-binary-path="${TOOLS_DIR}/kops" \
