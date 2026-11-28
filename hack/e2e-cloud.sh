@@ -14,6 +14,13 @@
 #                    --use-nftables-for-netpol=true for nftables, and wait until every kube-router pod is Ready and
 #                    runs that digest. It records what it deployed in <work dir>/image.json, and running it again
 #                    doesn't add the flag twice.
+#   test             Run the upstream [sig-network] e2e suite with kubetest2, using the test package for the Kubernetes
+#                    version the cluster reports, and write its JUnit to <work dir>/artifacts/junit_01.xml. It records
+#                    the worker nodes before and after the suite, and the suite's exit code, in <work dir>/test, so
+#                    that collect can tell a reclaimed spot worker from a real failure. It succeeds whenever the suite
+#                    runs to the end and writes its JUnit, even if specs fail, since collect decides what fails the
+#                    run. Every PROVIDER shares it, since it only needs the kubeconfig, apart from how it launches the
+#                    suite (kops has a kubetest2 tester of its own).
 #   down             Delete the cluster with kubetest2 kops --down, or with kops itself if that fails, and fail if
 #                    the cluster may still exist. It's fine to run when there's no cluster, so CI always runs it.
 #
@@ -28,8 +35,10 @@
 #                                               and up and down won't run without one, while install-tools falls
 #                                               back to "local")
 #   E2E_WORK_DIR          path                  Where everything a run writes goes: tools, logs, kubetest2's
-#                                               artifacts and run dir, the cluster's SSH key, and the kubeconfig
-#                                               unless you set one
+#                                               artifacts and run dir, the e2e test package, the cluster's SSH key,
+#                                               and the kubeconfig unless you set one. Its path can't have
+#                                               whitespace, since kops's tester hands the suite paths under it in
+#                                               an unquoted list of flags
 #                                               (default: _output/e2e-cloud/<RUN_ID>-<BACKEND>, so that both
 #                                               backends can run at once)
 #   E2E_QUIET             true | false          Write each subcommand's output to <work dir>/logs/<subcommand>.log
@@ -53,10 +62,17 @@
 #                                               up once and uses its digest, while a digest can be from any registry
 #                                               and gets used as is (default: cloudnativelabs/kube-router-git:master,
 #                                               which kube-router's CI pushes on every merge)
+#   E2E_FOCUS             regex                 The specs test runs (default: \[sig-network\])
+#   E2E_SKIP              regex                 The specs test skips (default: the list under Configuration below,
+#                                               modeled on how kops runs these specs in its own CI)
+#   E2E_SKIP_EXTRA        regex                 More specs to skip, added to E2E_SKIP with a | (default: none)
+#   E2E_PROCS             N                     How many specs test runs at once (default: 25, like kops's own jobs)
 #
 # KOPS_DISCOVERY_STORE is always empty, whatever you set it to, since pipeline clusters don't have an OIDC discovery
 # store, and the kubetest2 kops deployer creates a public bucket for one on every run when the variable is unset.
-# KUBECACHEDIR always points into the work dir, so that kubectl's cache stays out of ~/.kube.
+# KUBECACHEDIR always points into the work dir, so that kubectl's cache stays out of ~/.kube, and so does
+# XDG_CACHE_HOME for kubetest2, so that each backend downloads a test package of its own. Go ignores XDG_CACHE_HOME on
+# macOS, where both backends share ~/Library/Caches, so only run one backend's test at a time there.
 #
 # A local run against the CI account uses the pipeline's own role, a RUN_ID of its own, and one kubeconfig per
 # backend, and runs each subcommand something like the following:
@@ -65,10 +81,11 @@
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh install-tools
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh up
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh deploy
+#   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh test
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh down
 #
 # install-tools needs go, git, and curl, up also needs ssh-keygen for the cluster's SSH key, deploy needs curl, jq,
-# and kubectl, and nothing needs sudo, since every tool we install lands in the work dir.
+# and kubectl, test needs jq and kubectl, and nothing needs sudo, since every tool we install lands in the work dir.
 
 set -euo pipefail
 
@@ -99,6 +116,14 @@ export KOPS_STATE_STORE="${KOPS_STATE_STORE:-s3://kube-router-kops-state-6962779
 export KOPS_DISCOVERY_STORE=""
 KUBE_ROUTER_IMAGE="${KUBE_ROUTER_IMAGE:-cloudnativelabs/kube-router-git:master}"
 NFTABLES_FLAG="--use-nftables-for-netpol=true"
+# kube-router-infra's docs/integration-pipeline.md lists the same regexes, so keep the two in sync
+E2E_FOCUS="${E2E_FOCUS:-\[sig-network\]}"
+if [[ -z "${E2E_SKIP:-}" ]]; then
+    E2E_SKIP='\[Slow\]|\[Serial\]|\[Disruptive\]|\[Flaky\]|\[HPA\]|Dashboard|RuntimeClass|RuntimeHandler|KubeProxy'
+    E2E_SKIP+='|kube-proxy|\[Feature:ServiceCIDRs\]|\[Feature:Example\]|\[Feature:Networking-Performance\]'
+fi
+E2E_SKIP_EXTRA="${E2E_SKIP_EXTRA:-}"
+E2E_PROCS="${E2E_PROCS:-25}"
 
 E2E_WORK_DIR="${E2E_WORK_DIR:-${REPO_ROOT}/_output/e2e-cloud/${RUN_ID}-${BACKEND}}"
 [[ "${E2E_WORK_DIR}" == /* ]] || E2E_WORK_DIR="${PWD}/${E2E_WORK_DIR}"
@@ -111,6 +136,8 @@ export KUBECONFIG="${KUBECONFIG:-${E2E_WORK_DIR}/kubeconfig}"
 export KUBECACHEDIR="${E2E_WORK_DIR}/kube-cache"
 # What deploy deployed, for collect's summary.json
 IMAGE_FILE="${E2E_WORK_DIR}/image.json"
+# What test saw, for collect: the worker nodes before and after the suite, and the suite's exit code
+TEST_DIR="${E2E_WORK_DIR}/test"
 # kubetest2 writes to ./_artifacts and ./_rundir unless these say otherwise
 export ARTIFACTS="${E2E_WORK_DIR}/artifacts"
 export KUBETEST2_RUN_DIR="${E2E_WORK_DIR}/rundir"
@@ -135,6 +162,10 @@ validate_config() {
     esac
     if [[ ! "${RUN_ID}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
         die "RUN_ID '${RUN_ID}' can only have lowercase letters, digits, and dashes, and no dash at either end"
+    fi
+    # kops's tester hands the suite paths under the work dir in an unquoted list of flags
+    if [[ "${E2E_WORK_DIR}" == *[[:space:]]* ]]; then
+        die "E2E_WORK_DIR can't have whitespace in its path, so point it somewhere without any, got '${E2E_WORK_DIR}'"
     fi
     # With a list, kops could write the cluster's credentials into any of its files, ~/.kube/config included, and
     # kubetest2 splits its --env values on commas, so kops would get a different KUBECONFIG than ours
@@ -174,7 +205,7 @@ run_phase() {
     # The log's path is built from BACKEND and RUN_ID, so we check them before opening it, and only say what's wrong
     # outside quiet mode, since this output may be public
     if ! (validate_config) > /dev/null 2>&1; then
-        log "${phase} FAILED, since BACKEND, RUN_ID, or KUBECONFIG isn't valid (E2E_QUIET=false says why)"
+        log "${phase} FAILED, since BACKEND, RUN_ID, E2E_WORK_DIR, or KUBECONFIG isn't valid (E2E_QUIET=false says why)"
         return 1
     fi
     local logfile="${LOG_DIR}/${phase}.log" start=${SECONDS} rc
@@ -198,14 +229,15 @@ run_phase() {
     return "${rc}"
 }
 
-# provider runs PROVIDER's provider_<name>_<phase> function. Only the phases that depend on how the cluster gets built
-# go through here, since the rest only need a kubeconfig and are shared.
+# provider runs PROVIDER's provider_<name>_<phase> function with the rest of the arguments. Only what depends on how
+# the cluster gets built goes through here, such as how test launches the suite, since the rest only needs a
+# kubeconfig and is shared.
 provider() {
     local fn="provider_${PROVIDER}_$1"
     if ! declare -F "${fn}" > /dev/null; then
         die "PROVIDER '${PROVIDER}' doesn't implement $1"
     fi
-    "${fn}"
+    "${fn}" "${@:2}"
 }
 
 # kctl runs kubectl against our cluster's context, which kops names after the cluster, so that a KUBECONFIG for the
@@ -290,6 +322,21 @@ wait_for_kube_router() {
             "${bad} of the ${checked} we found aren't, see above"
     fi
     log "All ${checked} kube-router pods on ${CLUSTER_NAME} are Ready and run ${DEPLOY_IMAGE}, for ${BACKEND}"
+}
+
+# record_workers writes the cluster's worker nodes to <work dir>/test/workers-<when>.json. A replaced node gets a new
+# UID and providerID even if it reuses a name, and a reclaimed one can stay listed as NotReady for a while.
+record_workers() {
+    local when="$1" workers
+    workers="$(kctl get nodes -l '!node-role.kubernetes.io/control-plane' -o json | jq '[.items[] | {
+        name: .metadata.name,
+        uid: .metadata.uid,
+        providerID: .spec.providerID,
+        created: .metadata.creationTimestamp,
+        ready: ([.status.conditions[]? | select(.type == "Ready") | .status][0] // "Unknown")
+    }] | sort_by(.name)')" || return 1
+    echo "${workers}" > "${TEST_DIR}/workers-${when}.json"
+    log "${CLUSTER_NAME} has $(jq length <<< "${workers}") worker nodes ${when} the suite"
 }
 
 # ---------------------------------------------------------------------------
@@ -557,6 +604,16 @@ provider_kops_deploy() {
     fi
 }
 
+# provider_kops_test runs the suite through kops's tester, which reads the cluster's spec from the state store to add
+# the e2e flags for its cloud (provider, zones, and the like) to the ginkgo tester flags it gets. The ginkgo tester
+# caches the test package in os.UserCacheDir(), so we give each backend its own.
+provider_kops_test() {
+    kops_require_tools kops kubetest2 kubetest2-kops kubetest2-tester-kops
+    # kops's tester writes to kops_kubetest2's TMPDIR, which up only creates when it generates an SSH key
+    mkdir -p "${E2E_WORK_DIR}/tmp" || die "Couldn't create the temp dir kops's tester needs, see mkdir's error above"
+    XDG_CACHE_HOME="${E2E_WORK_DIR}/cache" kops_kubetest2 --test=kops -- "$@"
+}
+
 # ---------------------------------------------------------------------------
 # Subcommand implementations
 # ---------------------------------------------------------------------------
@@ -580,6 +637,46 @@ cmd_deploy() {
     wait_for_kube_router
 }
 
+cmd_test() {
+    require_run_id
+    # A previous attempt's results would pass for this one's, so they go before anything here can fail
+    local report="${ARTIFACTS}/junit_01.xml"
+    rm -f "${report}" "${TEST_DIR}"/{workers-before.json,workers-after.json,exit-code}
+    # The suite uses KUBECONFIG's current context rather than kctl's --context, so it has to be our cluster
+    local context
+    context="$(kctl config current-context 2> /dev/null || true)"
+    if [[ "${context}" != "${CLUSTER_NAME}" ]]; then
+        die "The suite runs against KUBECONFIG's current context, which has to be ${CLUSTER_NAME} but is" \
+            "'${context}', so use the KUBECONFIG that up wrote for this backend"
+    fi
+    # The ginkgo tester downloads the latest release's test package unless told otherwise, so we ask the cluster
+    local version
+    version="$(kctl version -o json | jq -r .serverVersion.gitVersion)" ||
+        die "Couldn't read the Kubernetes version ${CLUSTER_NAME} runs, see kubectl's error above"
+    mkdir -p "${TEST_DIR}"
+    record_workers before || die "Couldn't list the worker nodes on ${CLUSTER_NAME}, see kubectl's error above"
+    local skip="${E2E_SKIP}${E2E_SKIP_EXTRA:+|${E2E_SKIP_EXTRA}}" rc=0
+    log "Running the specs matching '${E2E_FOCUS}' from the ${version} test package, ${E2E_PROCS} at a time," \
+        "skipping '${skip}'"
+    # Like kops's own jobs, we give the suite an hour and don't retry flaky specs, and ginkgo still writes the JUnit
+    # when it times out
+    provider test --test-package-version="${version}" --parallel="${E2E_PROCS}" --timeout=60m \
+        --focus-regex="${E2E_FOCUS}" --skip-regex="${skip}" || rc=$?
+    echo "${rc}" > "${TEST_DIR}/exit-code"
+    record_workers after ||
+        log "Couldn't list the worker nodes on ${CLUSTER_NAME} after the suite, see kubectl's error above"
+    if [[ ! -s "${report}" ]]; then
+        die "The suite didn't write ${report#"${REPO_ROOT}/"} (kubetest2 exited ${rc}), so it didn't run to the" \
+            "end, see its output above"
+    fi
+    if ((rc == 0)); then
+        log "Every spec passed, see ${report#"${REPO_ROOT}/"}"
+    else
+        log "The suite finished with failures (kubetest2 exited ${rc}), see ginkgo's summary above and" \
+            "${report#"${REPO_ROOT}/"}, and collect decides what they mean"
+    fi
+}
+
 cmd_down() {
     require_run_id
     provider down
@@ -594,10 +691,11 @@ case "${SUBCOMMAND}" in
     install-tools) run_phase install-tools ;;
     up) run_phase up ;;
     deploy) run_phase deploy ;;
+    test) run_phase test ;;
     down) run_phase down ;;
     *)
         echo "Unknown subcommand: '${SUBCOMMAND}'" >&2
-        echo "Usage: $0 {install-tools|up|deploy|down}" >&2
+        echo "Usage: $0 {install-tools|up|deploy|test|down}" >&2
         exit 1
         ;;
 esac
