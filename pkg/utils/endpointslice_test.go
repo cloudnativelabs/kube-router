@@ -8,50 +8,77 @@ import (
 )
 
 func TestEndpointIsReadyOrServing(t *testing.T) {
+	// Based on the Kubernetes EndpointSlices conditions documentation:
+	// https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions
+	// Ready is publishNotReadyAddresses || (serving && !terminating).
 	tests := []struct {
 		name       string
 		conditions discoveryv1.EndpointConditions
 		want       bool
 	}{
 		{
-			name:       "nil conditions are interpreted as usable",
-			conditions: discoveryv1.EndpointConditions{},
-			want:       true,
+			// publishNotReadyAddresses=false, serving=false, terminating=false
+			name: "not ready and not serving",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(false), Serving: new(false), Terminating: new(false),
+			},
+			want: false,
 		},
 		{
-			name:       "ready endpoint is usable",
-			conditions: discoveryv1.EndpointConditions{Ready: new(true)},
-			want:       true,
+			// publishNotReadyAddresses=false, serving=false, terminating=true
+			name: "terminating and not serving",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(false), Serving: new(false), Terminating: new(true),
+			},
+			want: false,
 		},
 		{
-			name:       "not ready endpoint with nil serving is usable",
-			conditions: discoveryv1.EndpointConditions{Ready: new(false)},
-			want:       true,
+			// publishNotReadyAddresses=false, serving=true, terminating=false
+			name: "ready and serving",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(true), Serving: new(true), Terminating: new(false),
+			},
+			want: true,
 		},
 		{
-			name:       "nil ready endpoint with serving disabled is usable",
-			conditions: discoveryv1.EndpointConditions{Serving: new(false)},
-			want:       true,
+			// publishNotReadyAddresses=false, serving=true, terminating=true
+			name: "terminating and still serving",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(false), Serving: new(true), Terminating: new(true),
+			},
+			want: true,
 		},
 		{
-			name:       "serving endpoint is usable even when not ready",
-			conditions: discoveryv1.EndpointConditions{Ready: new(false), Serving: new(true)},
-			want:       true,
+			// publishNotReadyAddresses=true, serving=false, terminating=false
+			name: "published while not serving",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(true), Serving: new(false), Terminating: new(false),
+			},
+			want: true,
 		},
 		{
-			name:       "terminating endpoint that is still serving is usable",
-			conditions: discoveryv1.EndpointConditions{Ready: new(false), Serving: new(true), Terminating: new(true)},
-			want:       true,
+			// publishNotReadyAddresses=true, serving=false, terminating=true
+			name: "published while terminating and not serving",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(true), Serving: new(false), Terminating: new(true),
+			},
+			want: true,
 		},
 		{
-			name:       "not ready and not serving endpoint is not usable",
-			conditions: discoveryv1.EndpointConditions{Ready: new(false), Serving: new(false)},
-			want:       false,
+			// publishNotReadyAddresses=true, serving=true, terminating=false
+			name: "published and ready",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(true), Serving: new(true), Terminating: new(false),
+			},
+			want: true,
 		},
 		{
-			name:       "terminating endpoint that is not serving is not usable",
-			conditions: discoveryv1.EndpointConditions{Ready: new(false), Serving: new(false), Terminating: new(true)},
-			want:       false,
+			// publishNotReadyAddresses=true, serving=true, terminating=true
+			name: "published while terminating and serving",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(true), Serving: new(true), Terminating: new(true),
+			},
+			want: true,
 		},
 	}
 
