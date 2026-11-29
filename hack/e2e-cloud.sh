@@ -64,7 +64,8 @@
 #                                               which kube-router's CI pushes on every merge)
 #   E2E_FOCUS             regex                 The specs test runs (default: \[sig-network\])
 #   E2E_SKIP              regex                 The specs test skips (default: the list under Configuration below,
-#                                               modeled on how kops runs these specs in its own CI)
+#                                               modeled on how kops runs these specs in its own CI, plus the IPv6
+#                                               and dual-stack specs an IPv4-only cluster can't pass)
 #   E2E_SKIP_EXTRA        regex                 More specs to skip, added to E2E_SKIP with a | (default: none)
 #   E2E_PROCS             N                     How many specs test runs at once (default: 25, like kops's own jobs)
 #
@@ -121,6 +122,9 @@ E2E_FOCUS="${E2E_FOCUS:-\[sig-network\]}"
 if [[ -z "${E2E_SKIP:-}" ]]; then
     E2E_SKIP='\[Slow\]|\[Serial\]|\[Disruptive\]|\[Flaky\]|\[HPA\]|Dashboard|RuntimeClass|RuntimeHandler|KubeProxy'
     E2E_SKIP+='|kube-proxy|\[Feature:ServiceCIDRs\]|\[Feature:Example\]|\[Feature:Networking-Performance\]'
+    # The clusters are IPv4-only, so we skip the specs that need IPv6 ("ipv6" or "ipv4,v6") or a dual-stack node, but
+    # keep the [Feature:IPv6DualStack] specs that only use IPv4
+    E2E_SKIP+='|\[Feature:Networking-IPv6\]|\[Feature:IPv6DualStack\].*(v6|dual-stack)'
 fi
 E2E_SKIP_EXTRA="${E2E_SKIP_EXTRA:-}"
 E2E_PROCS="${E2E_PROCS:-25}"
