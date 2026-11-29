@@ -17,11 +17,18 @@
 #                    doesn't add the flag twice.
 #   test             Run the upstream [sig-network] e2e suite with kubetest2, using the test package for the Kubernetes
 #                    version the cluster reports, and write its JUnit to <work dir>/artifacts/junit_01.xml. It records
-#                    the worker nodes before and after the suite, and the suite's exit code, in <work dir>/test, so
+#                    the worker nodes before and after the suite, its version, and its exit code in <work dir>/test, so
 #                    that collect can tell a reclaimed spot worker from a real failure. It succeeds whenever the suite
 #                    runs to the end and writes its JUnit, even if specs fail, since collect decides what fails the
 #                    run. Every PROVIDER shares it, since it only needs the kubeconfig, apart from how it launches the
 #                    suite (kops has a kubetest2 tester of its own).
+#   collect          Write <work dir>/results with nothing in it but junit/junit_01.xml and a summary.json describing
+#                    the run, so that it can be published as is, and print the summary. Checked in this order, the
+#                    status is infra-failure when up failed or deploy never finished, fail when deploy failed before
+#                    test could run, infra-failure when test wrote no complete JUnit or worker records, the suite was
+#                    cut short or never got past its setup, or a worker went away during it, fail when deploy failed
+#                    or a spec failed that isn't in hack/e2e-cloud/expected-failures.txt, and pass otherwise. It
+#                    never talks to the cluster or AWS, and it succeeds whenever it writes summary.json.
 #   down             Delete the cluster with kubetest2 kops --down, or with kops itself if that fails, and fail if
 #                    the cluster may still exist. It's fine to run when there's no cluster, so CI always runs it.
 #
@@ -68,6 +75,8 @@
 #                                               up once and uses its digest, while a digest can be from any registry
 #                                               and gets used as is (default: cloudnativelabs/kube-router-git:master,
 #                                               which kube-router's CI pushes on every merge)
+#   KUBE_ROUTER_COMMIT    sha                   The kube-router commit that KUBE_ROUTER_IMAGE was built from, for
+#                                               collect's summary.json (default: this checkout's HEAD)
 #   E2E_FOCUS             regex                 The specs test runs (default: \[sig-network\])
 #   E2E_SKIP              regex                 The specs test skips, replacing hack/e2e-cloud/skips.txt entirely
 #                                               (default: the regexes in that file, joined with |, each with a
@@ -89,10 +98,12 @@
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh up
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh deploy
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh test
+#   hack/e2e-cloud.sh collect
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh down
 #
 # install-tools needs go, git, and curl, up also needs ssh-keygen for the cluster's SSH key, deploy needs curl, jq,
-# and kubectl, test needs jq and kubectl, and nothing needs sudo, since every tool we install lands in the work dir.
+# and kubectl, test needs jq and kubectl, collect needs jq, and nothing needs sudo, since every tool we install lands
+# in the work dir.
 
 set -euo pipefail
 
@@ -124,12 +135,14 @@ KOPS_PERMISSIONS_BOUNDARY="${KOPS_PERMISSIONS_BOUNDARY-arn:aws:iam::696277998595
 # any other value to kops create cluster as a discovery store
 export KOPS_DISCOVERY_STORE=""
 KUBE_ROUTER_IMAGE="${KUBE_ROUTER_IMAGE:-cloudnativelabs/kube-router-git:master}"
+KUBE_ROUTER_COMMIT="${KUBE_ROUTER_COMMIT:-}"
 NFTABLES_FLAG="--use-nftables-for-netpol=true"
 # kube-router-infra's docs/integration-pipeline.md covers the focus and skips too, so update it when they change
 E2E_FOCUS="${E2E_FOCUS:-\[sig-network\]}"
 E2E_SKIP="${E2E_SKIP:-}"
 # Only test reads it, so that the other subcommands don't depend on it
 SKIPS_FILE="${REPO_ROOT}/hack/e2e-cloud/skips.txt"
+EXPECTED_FAILURES_FILE="${REPO_ROOT}/hack/e2e-cloud/expected-failures.txt"
 E2E_SKIP_EXTRA="${E2E_SKIP_EXTRA:-}"
 E2E_PROCS="${E2E_PROCS:-25}"
 
@@ -144,8 +157,10 @@ export KUBECONFIG="${KUBECONFIG:-${E2E_WORK_DIR}/kubeconfig}"
 export KUBECACHEDIR="${E2E_WORK_DIR}/kube-cache"
 # What deploy deployed, for collect's summary.json
 IMAGE_FILE="${E2E_WORK_DIR}/image.json"
-# What test saw, for collect: the worker nodes before and after the suite, and the suite's exit code
+# What test saw, for collect: the worker nodes before and after the suite, the test package, and the exit code
 TEST_DIR="${E2E_WORK_DIR}/test"
+# What collect writes, which gets published as is, so nothing else may ever go in it
+RESULTS_DIR="${E2E_WORK_DIR}/results"
 # kubetest2 writes to ./_artifacts and ./_rundir unless these say otherwise
 export ARTIFACTS="${E2E_WORK_DIR}/artifacts"
 export KUBETEST2_RUN_DIR="${E2E_WORK_DIR}/rundir"
@@ -639,27 +654,55 @@ cmd_install_tools() {
     provider install_tools
 }
 
+# forget_from removes what $1 and the phases after it recorded for collect, so that a new attempt at a phase is never
+# paired with a later phase's results from an earlier attempt
+forget_from() {
+    local files=("${ARTIFACTS}/junit_01.xml"
+        "${TEST_DIR}"/{workers-before.json,workers-after.json,package-version,exit-code})
+    [[ "$1" == test ]] || files+=("${E2E_WORK_DIR}/deploy.exit-code" "${IMAGE_FILE}")
+    [[ "$1" != up ]] || files+=("${E2E_WORK_DIR}/up.ok")
+    rm -f "${files[@]}"
+}
+
+# up leaves up.ok in the work dir when it succeeds, so that collect can tell when it didn't
 cmd_up() {
     require_run_id
+    forget_from up
     provider up
+    touch "${E2E_WORK_DIR}/up.ok"
 }
 
 cmd_deploy() {
     require_run_id
-    resolve_image
-    log "Deploying ${DEPLOY_IMAGE} to ${CLUSTER_NAME}"
-    provider deploy
-    # We record it as soon as the cluster has it, so that a deploy that fails later still says what it tried
-    jq -n --arg requested "${KUBE_ROUTER_IMAGE}" --arg image "${DEPLOY_IMAGE}" \
-        '{requested: $requested, image: $image, digest: ($image | sub("^.*@"; ""))}' > "${IMAGE_FILE}"
-    wait_for_kube_router
+    forget_from deploy
+    # We don't record the 128 and up that a signal gives, so that collect takes a deploy that got cut off for one that
+    # never ran rather than one that failed. kubectl exits 1 on SIGINT, which is why the traps give the subshell the
+    # signal's status. Bash ignores errexit in anything run as a condition, hence the subshell.
+    local rc
+    set +e
+    (
+        set -e
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        resolve_image
+        log "Deploying ${DEPLOY_IMAGE} to ${CLUSTER_NAME}"
+        provider deploy
+        # We record it as soon as the cluster has it, so that a deploy that fails later still says what it tried
+        jq -n --arg requested "${KUBE_ROUTER_IMAGE}" --arg image "${DEPLOY_IMAGE}" \
+            '{requested: $requested, image: $image, digest: ($image | sub("^.*@"; ""))}' > "${IMAGE_FILE}"
+        wait_for_kube_router
+    )
+    rc=$?
+    set -e
+    ((rc >= 128)) || echo "${rc}" > "${E2E_WORK_DIR}/deploy.exit-code"
+    return "${rc}"
 }
 
 cmd_test() {
     require_run_id
     # A previous attempt's results would pass for this one's, so they go before anything here can fail
     local report="${ARTIFACTS}/junit_01.xml"
-    rm -f "${report}" "${TEST_DIR}"/{workers-before.json,workers-after.json,exit-code}
+    forget_from test
     # E2E_SKIP replaces the file rather than adding to it, while E2E_SKIP_EXTRA adds to whichever one we use
     local skip="${E2E_SKIP}" line
     if [[ -z "${skip}" ]]; then
@@ -682,6 +725,7 @@ cmd_test() {
     version="$(kctl version -o json | jq -r .serverVersion.gitVersion)" ||
         die "Couldn't read the Kubernetes version ${CLUSTER_NAME} runs, see kubectl's error above"
     mkdir -p "${TEST_DIR}"
+    echo "${version}" > "${TEST_DIR}/package-version"
     record_workers before || die "Couldn't list the worker nodes on ${CLUSTER_NAME}, see kubectl's error above"
     local rc=0
     log "Running the specs matching '${E2E_FOCUS}' from the ${version} test package, ${E2E_PROCS} at a time," \
@@ -705,6 +749,98 @@ cmd_test() {
     fi
 }
 
+# cmd_collect writes RESULTS_DIR from what the earlier phases left in the work dir, without the cluster or AWS. The
+# fields of summary.json are the object at the end of the jq below: finished is when collect ran, suite_seconds is how
+# long the suite took, and the counts and spec lists cover distinct [It] specs, where a spec with any failed report
+# counts as failed.
+cmd_collect() {
+    require_run_id
+    local report="${ARTIFACTS}/junit_01.xml" junit=false up=false commit="${KUBE_ROUTER_COMMIT}" summary
+    rm -rf "${RESULTS_DIR}"
+    mkdir -p "${RESULTS_DIR}/junit"
+    if [[ -s "${report}" ]]; then
+        # A private ECR registry's host names its AWS account, so the public copy and summary.json leave that out
+        sed -E 's/[0-9]{12}(\.dkr\.ecr\.)/ACCOUNT\1/g' "${report}" > "${RESULTS_DIR}/junit/junit_01.xml"
+        junit=true
+    fi
+    [[ ! -e "${E2E_WORK_DIR}/up.ok" ]] || up=true
+    [[ -n "${commit}" ]] || commit="$(git -C "${REPO_ROOT}" rev-parse HEAD 2> /dev/null || true)"
+    # The testcase and suite lines are all we read, so that jq never parses the megabytes of skipped specs' XML. Names
+    # are XML-escaped there, so we decode them, and the list's entries too in case one got copied with the escapes.
+    summary="$({ grep -sE '</?testsuites[ >]|<testcase |"SpecialSuiteFailureReason"' "${report}" || true; } |
+        jq -Rn --arg run_id "${RUN_ID}" --arg backend "${BACKEND}" --arg cluster "${CLUSTER_NAME}" \
+            --arg commit "${commit}" --arg kops "${KOPS_VERSION}" --arg kubernetes "${KUBERNETES_VERSION}" \
+            --arg package "$(cat "${TEST_DIR}/package-version" 2> /dev/null || true)" \
+            --arg deploy_rc "$(cat "${E2E_WORK_DIR}/deploy.exit-code" 2> /dev/null || true)" \
+            --arg test_rc "$(cat "${TEST_DIR}/exit-code" 2> /dev/null || true)" \
+            --arg finished "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson up "${up}" --argjson junit "${junit}" \
+            --argjson image "$(cat "${IMAGE_FILE}" 2> /dev/null || echo null)" \
+            --argjson before "$(cat "${TEST_DIR}/workers-before.json" 2> /dev/null || echo null)" \
+            --argjson after "$(cat "${TEST_DIR}/workers-after.json" 2> /dev/null || echo null)" \
+            --rawfile list "${EXPECTED_FAILURES_FILE}" '
+        def unxml: gsub("&#34;"; "\"") | gsub("&#39;"; "'\''") | gsub("&lt;"; "<") | gsub("&gt;"; ">")
+            | gsub("&amp;"; "&");
+        def failed: IN("failed", "panicked", "timedout", "interrupted", "aborted");
+        def text: if . == "" then null else . end;
+        [inputs] as $lines
+        | [$lines[] | capture("<testcase name=\"(?<name>[^\"]*)\" classname=\"[^\"]*\" status=\"(?<status>[a-z]+)\"";
+            "g")] as $cases
+        | [$lines[] | capture("<testsuites [^>]*time=\"(?<t>[0-9.]+)\"").t | tonumber | round][0] as $seconds
+        | [$lines[] | capture("\"SpecialSuiteFailureReason\" value=\"(?<r>[^\"]+)\"").r | unxml][0] as $cut_short
+        | [$cases | map(select(.name | startswith("[It] "))) | group_by(.name)[] | {name: (.[0].name | unxml),
+            result: (if any(.status | failed) then "failed" elif any(.status == "passed") then "passed"
+                else "skipped" end)}] as $specs
+        | [$list | split("\n")[] | capture("^(?<flaky>flaky )?((?<backend>iptables|nftables) )?(?<name>\\[.+)$")
+            | select(.backend | . == null or . == $backend) | .name |= unxml] as $entries
+        | [$specs[] | select(.result == "failed") | .name] as $failures
+        | [$failures[] | select(IN($entries[].name) | not)] as $unlisted
+        | ($deploy_rc | tonumber? // null) as $deploy
+        | (if $before == null or $after == null then [[], []] else [
+            [$before[] | . as $w | ($after | map(select(.uid == $w.uid))[0]) as $now
+                | select($now == null or ($w.ready == "True" and $now.ready != "True")) | .name],
+            [$after[] | . as $w | select($before | any(.uid == $w.uid) | not) | .name]] end) as [$gone, $new]
+        | (if $up | not then ["infra-failure", "up did not succeed"]
+            elif $deploy == null then ["infra-failure", "deploy did not run or got cut off"]
+            elif ($junit | not) and $deploy != 0 then ["fail", "deploy failed"]
+            elif $junit | not then ["infra-failure", "test did not write junit_01.xml"]
+            elif ($lines | any(contains("</testsuites>")) | not) then ["infra-failure", "junit_01.xml is incomplete"]
+            elif $cut_short then ["infra-failure", "the suite ended early: \($cut_short)"]
+            elif $cases | any((.name | IN("[BeforeSuite]", "[SynchronizedBeforeSuite]")) and (.status | failed))
+                then ["infra-failure", "the suite setup failed"]
+            elif $specs | all(.result == "skipped") then ["infra-failure", "no specs ran"]
+            elif $before == null or $after == null then ["infra-failure", "test did not record the workers"]
+            elif ($gone + $new) != [] then ["infra-failure", "workers went away or got replaced during the suite"]
+            elif $deploy != 0 then ["fail", "deploy failed"]
+            elif $unlisted != [] then ["fail", "specs failed that are not on the expected failures list"]
+            else ["pass", ""] end) as [$status, $reason]
+        | {run_id: $run_id, backend: $backend, cluster: $cluster, status: $status, reason: ($reason | text),
+            commit: ($commit | text), image: ($image.image // "" | sub("^[0-9]{12}\\.dkr\\.ecr\\.[^/]+/"; "") | text),
+            digest: $image.digest, kops_version: $kops,
+            kubernetes_version: (($package | text) // $kubernetes), test_package_version: ($package | text),
+            finished: $finished, suite_seconds: $seconds, test_exit_code: ($test_rc | tonumber? // null),
+            passed: ([$specs[] | select(.result == "passed")] | length), failed: ($failures | length),
+            skipped: ([$specs[] | select(.result == "skipped")] | length), unlisted_failures: $unlisted,
+            expected_failures: [$failures[] | select(IN($entries[].name))],
+            unexpected_passes: [$specs[] | select(.result == "passed") | .name
+                | select(IN($entries[] | select(.flaky == null) | .name))],
+            workers_changed: (if $before == null or $after == null then null else ($gone + $new) != [] end),
+            workers_gone: $gone, workers_new: $new}')"
+    echo "${summary}" > "${RESULTS_DIR}/summary.json"
+    log "Wrote ${RESULTS_DIR#"${REPO_ROOT}/"}"
+}
+
+# print_summary prints the status, counts, and spec names from summary.json, which gets published anyway, so that
+# it's safe for a public job log even in quiet mode
+print_summary() {
+    jq -r '"=== [e2e-cloud] \(.cluster): \(.status)\(if .reason then " (\(.reason))" else "" end) ===",
+        "Specs: \(.passed) passed, \(.failed) failed (\(.expected_failures | length) expected), \(.skipped) skipped",
+        if .unlisted_failures == [] then empty else "Failed and not on the expected failures list:",
+            "  \(.unlisted_failures[])" end,
+        if .unexpected_passes == [] then empty else "Passed, so they can come off the expected failures list:",
+            "  \(.unexpected_passes[])" end' "${RESULTS_DIR}/summary.json"
+}
+
 cmd_down() {
     require_run_id
     provider down
@@ -720,10 +856,15 @@ case "${SUBCOMMAND}" in
     up) run_phase up ;;
     deploy) run_phase deploy ;;
     test) run_phase test ;;
+    # Two statements rather than &&, since bash ignores errexit on the left of an &&
+    collect)
+        run_phase collect
+        print_summary
+        ;;
     down) run_phase down ;;
     *)
         echo "Unknown subcommand: '${SUBCOMMAND}'" >&2
-        echo "Usage: $0 {install-tools|up|deploy|test|down}" >&2
+        echo "Usage: $0 {install-tools|up|deploy|test|collect|down}" >&2
         exit 1
         ;;
 esac
