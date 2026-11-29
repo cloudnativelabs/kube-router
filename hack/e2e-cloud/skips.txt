@@ -1,0 +1,42 @@
+# The upstream e2e specs that hack/e2e-cloud.sh's test skips by default. Each line that isn't blank or a # comment is
+# one Go regex, used as is, and test joins them with | into the suite's --skip-regex. Setting E2E_SKIP replaces this
+# file entirely, while E2E_SKIP_EXTRA adds more regexes, with a |, to whichever of the two is in use.
+#
+# Every entry or group of entries has a comment saying why it's skipped, and what would let it come back where that
+# applies. A spec that can run here but fails belongs in expected-failures.txt instead, so that a pass still shows up
+# there (unless it's marked flaky).
+
+# The suite's own tags, which kops's jobs skip too: [Slow] specs take too long, [Serial] ones can't run alongside the
+# rest, [Disruptive] ones break the cluster for everything else, and [Flaky] ones are unreliable upstream
+\[Slow\]
+\[Serial\]
+\[Disruptive\]
+\[Flaky\]
+
+# kube-router replaces kube-proxy on these clusters, so the specs that check kube-proxy itself (its conntrack
+# settings, metrics, URLs, restarts, and migrations) can't pass, and kops skips them for kube-router too
+KubeProxy
+kube-proxy
+
+# Carried over from the list maintainers have run by hand, and none of them matches a [sig-network] spec in the v1.36
+# test package, so they only matter with a wider E2E_FOCUS (RuntimeClass, RuntimeHandler, and [Feature:Example] match
+# sig-node specs, while [HPA], Dashboard, and [Feature:ServiceCIDRs] match nothing at all)
+\[HPA\]
+Dashboard
+RuntimeClass
+RuntimeHandler
+\[Feature:Example\]
+\[Feature:ServiceCIDRs\]
+
+# The iperf2 spec measures throughput between nodes rather than checking how kube-router behaves, so it would mostly
+# tell us about the instance types
+\[Feature:Networking-Performance\]
+
+# The clusters are IPv4-only, so we skip the specs that need IPv6 ("ipv6" or "ipv4,v6") or a dual-stack node, but
+# keep the [Feature:IPv6DualStack] specs that only use IPv4. They come back with an IPv6 or dual-stack provider.
+\[Feature:Networking-IPv6\]
+\[Feature:IPv6DualStack\].*(v6|dual-stack)
+
+# AWS's default load balancer can't do UDP ("Protocol UDP not supported by LoadBalancer"), so each of these waits out
+# its 902s timeout for a load balancer that never comes. They come back once the provider gives UDP services one.
+should be able to preserve UDP traffic when server pod cycles for a LoadBalancer service on (different|the same) nodes
