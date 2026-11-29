@@ -1,0 +1,289 @@
+# Runs the upstream Kubernetes [sig-network] e2e suite against kube-router's master image on kops clusters in the CI
+# AWS account, one per NetworkPolicy backend, and publishes the results to https://d17ytqjn3lbc16.cloudfront.net.
+# hack/e2e-cloud.sh does the work, so a maintainer can run the same phases from their own machine.
+name: ci-e2e-cloud
+
+# Manual runs only for now. The jobs that hold AWS credentials use the aws-integration environment, so this workflow
+# must never run on pull_request or pull_request_target, which would hand those credentials to fork code.
+on:
+  workflow_dispatch:
+    inputs:
+      kubernetes_version:
+        description: Kubernetes version for the clusters, like v1.36.7 (empty for the KUBERNETES_VERSION pin below)
+        type: string
+        default: ""
+      kops_version:
+        description: kops version, like v1.36.2 (empty for the KOPS_VERSION pin below)
+        type: string
+        default: ""
+      backends:
+        description: Which NetworkPolicy backends to run
+        type: choice
+        options: [both, iptables, nftables]
+        default: both
+      skip_extra:
+        description: More specs to skip, a regex added to hack/e2e-cloud/skips.txt's with a |
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One run at a time, with at most one more waiting, since GitHub cancels a waiting run when another queues up behind
+# it. A whole run rather than each backend, so that one run's down never overlaps the next one's up (the CI account's
+# on-demand quota only fits two control planes), and one run's index never overwrites a later run's.
+concurrency:
+  group: ci-e2e-cloud
+  cancel-in-progress: false
+
+env:
+  # hack/e2e-cloud.sh reads these two as its defaults, so local runs use the same versions as CI. The CI role's IAM
+  # permissions and the boundary on kops's roles fit what this kops version does, so recheck them on a kops minor bump,
+  # and keep Kubernetes at or below kops's own minor version.
+  KOPS_VERSION: "v1.36.2"
+  KUBERNETES_VERSION: "v1.36.7"
+  GO_VERSION: "~1.27.3"
+
+jobs:
+  # Both backends test the same image, so we resolve the moving master tag to a digest once
+  image:
+    name: resolve the master image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+    - name: Resolve cloudnativelabs/kube-router-git:master to a digest
+      id: resolve
+      run: |
+        repo=docker.io/cloudnativelabs/kube-router-git
+        digest="$(docker buildx imagetools inspect "${repo}:master" --format '{{.Manifest.Digest}}')"
+        [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Got '${digest}' rather than a digest" >&2; exit 1; }
+        # The build's provenance records the commit it came from, and without it collect records this workflow's own
+        commit="$(docker buildx imagetools inspect "${repo}@${digest}" --format '{{json .Provenance}}' |
+          jq -r '[.. | .vcs? | objects | .revision] | unique | if length == 1 then .[0] else "" end')" || commit=""
+        [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] || commit=""
+        echo "${repo}:master is ${repo}@${digest}, built from '${commit}'"
+        echo "image=${repo}@${digest}" >> "${GITHUB_OUTPUT}"
+        echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
+
+  e2e:
+    name: e2e-cloud (${{ matrix.backend }})
+    needs: image
+    runs-on: ubuntu-latest
+    environment: aws-integration
+    permissions:
+      contents: read
+      id-token: write
+    # Under the role's 4 hour session, and above the step timeouts below added up
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: &backends >-
+          ${{ fromJSON(inputs.backends == 'iptables' && '["iptables"]' ||
+          inputs.backends == 'nftables' && '["nftables"]' || '["iptables", "nftables"]') }}
+    env:
+      BACKEND: ${{ matrix.backend }}
+      # A re-run keeps the run ID, so the attempt keeps its cluster and results apart from the earlier one's
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      KUBE_ROUTER_IMAGE: ${{ needs.image.outputs.image }}
+      KUBE_ROUTER_COMMIT: ${{ needs.image.outputs.commit }}
+      # Empty unless the dispatch asked for something else, and hack/e2e-cloud.sh then falls back to the pins above
+      KOPS_VERSION: ${{ inputs.kops_version }}
+      KUBERNETES_VERSION: ${{ inputs.kubernetes_version }}
+      E2E_SKIP_EXTRA: ${{ inputs.skip_extra }}
+      # The kubetest2 kops deployer gives kops a fresh environment with AWS_PROFILE in it but none of the AWS_*
+      # credential variables, so the credentials go in a profile in ~/.aws, outside the workspace
+      AWS_PROFILE: kube-router-e2e
+    steps:
+    # Always this workflow's own commit, which the aws-integration environment only allows to be master's, so that the
+    # script and page that handle the credentials never come from anywhere else
+    - name: Check out code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    # install-tools builds kubetest2 from kops's own module, which kube-router's module cache wouldn't help with
+    - name: Set up Go
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+
+    # Before the credentials, since it doesn't need them, and the script refuses dispatch inputs that aren't versions
+    # before it downloads or runs anything
+    - name: Install tools
+      timeout-minutes: 20
+      run: hack/e2e-cloud.sh install-tools
+
+    # Even when install-tools failed, so that publish can record a failed download. up still needs every step before
+    # it to succeed, and every later phase refuses a bad dispatch input the same way install-tools did.
+    - name: Assume the integration role
+      if: ${{ !cancelled() }}
+      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      with:
+        role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
+        role-session-name: e2e-cloud-${{ github.run_id }}-${{ matrix.backend }}
+        role-duration-seconds: 14400
+        aws-region: us-east-2
+        aws-profile: kube-router-e2e
+
+    # Never after a cancellation, since a step without a condition only runs when everything before it succeeded
+    - name: Create the cluster
+      timeout-minutes: 45
+      run: hack/e2e-cloud.sh up
+
+    - name: Deploy kube-router
+      timeout-minutes: 20
+      run: hack/e2e-cloud.sh deploy
+
+    - name: Run the e2e suite
+      timeout-minutes: 80
+      run: hack/e2e-cloud.sh test
+
+    # collect and publish run after a failed phase too, so that the site records infrastructure failures
+    - name: Collect the results
+      id: collect
+      if: ${{ !cancelled() }}
+      timeout-minutes: 5
+      run: hack/e2e-cloud.sh collect
+
+    - name: Publish the results
+      id: publish
+      if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+      timeout-minutes: 10
+      run: hack/e2e-cloud.sh publish
+
+    # Only a pass passes the job, since expected failures and unexpected passes already count as one in summary.json
+    - name: Report the result
+      if: ${{ !cancelled() }}
+      env:
+        PUBLISHED: ${{ steps.publish.outcome == 'success' }}
+      run: |
+        summary="_output/e2e-cloud/${RUN_ID}-${BACKEND}/results/summary.json"
+        if [[ ! -s "${summary}" ]]; then
+          echo "### ${BACKEND}: no results, since collect didn't finish" >> "${GITHUB_STEP_SUMMARY}"
+          exit 1
+        fi
+        jq -r --argjson published "${PUBLISHED}" '
+          "### \(.backend): \(.status)",
+          (if .status == "infra-failure" then "Something outside kube-router went wrong, so this run says nothing" +
+            " about it either way: \(.reason)" elif .reason then "Why: \(.reason)" else empty end),
+          "",
+          "Specs: \(.passed) passed, \(.failed) failed (\(.expected_failures | length) expected), \(.skipped) skipped",
+          (if .unlisted_failures == [] then empty else "", "Failed and not on the expected failures list:",
+            (.unlisted_failures[] | "- `\(.)`") end),
+          (if .unexpected_passes == [] then empty else "", "Passed, so they can come off the expected failures list:",
+            (.unexpected_passes[] | "- `\(.)`") end),
+          (if $published then "", "Summary: https://d17ytqjn3lbc16.cloudfront.net/runs/" +
+            "\(.finished[0:10])-\(.run_id)-\(.backend)/summary.json, and every run:" +
+            " https://d17ytqjn3lbc16.cloudfront.net/" else "", "The results did not get published." end)
+        ' "${summary}" >> "${GITHUB_STEP_SUMMARY}"
+        jq -e '.status == "pass"' "${summary}" > /dev/null
+
+  # A job of its own, since GitHub stops a cancelled job's cleanup steps after five minutes and deleting a cluster can
+  # take longer. It runs whenever e2e started, since up may have left a cluster behind whatever happened after, and
+  # every step runs whatever happened before it, which also keeps them going after a cancellation. down copes with
+  # there being no cluster.
+  down:
+    name: e2e-cloud down (${{ matrix.backend }})
+    needs: e2e
+    if: ${{ always() && needs.e2e.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    environment: aws-integration
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: *backends
+    env:
+      BACKEND: ${{ matrix.backend }}
+      # One work dir for every attempt's down below, so that they all find the tools install-tools put there
+      E2E_WORK_DIR: _output/e2e-cloud/down
+      KOPS_VERSION: ${{ inputs.kops_version }}
+      KUBERNETES_VERSION: ${{ inputs.kubernetes_version }}
+      AWS_PROFILE: kube-router-e2e
+    steps:
+    - name: Check out code
+      if: ${{ always() }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      if: ${{ always() }}
+      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+
+    # Before the credentials for the same reason as in e2e, and down manages with kops alone if the rest fails
+    - name: Install tools
+      if: ${{ always() }}
+      timeout-minutes: 20
+      run: hack/e2e-cloud.sh install-tools
+
+    - name: Assume the integration role
+      if: ${{ always() }}
+      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      with:
+        role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
+        role-session-name: e2e-cloud-${{ github.run_id }}-${{ matrix.backend }}-down
+        aws-region: us-east-2
+        aws-profile: kube-router-e2e
+
+    # Re-running just this job bumps the attempt, while each attempt of e2e named its cluster after its own, so we
+    # delete every attempt's, and one that never had a cluster comes back gone in a few seconds. The current attempt
+    # goes first with no limit of its own, and each older one gets 10 of the step's 45 minutes, after which timeout
+    # SIGKILLs its whole process group (kubetest2 ignores SIGTERM during down), so that a stuck old cluster can't keep a
+    # newer one from being deleted.
+    - name: Delete the clusters
+      if: ${{ always() }}
+      timeout-minutes: 45
+      run: |
+        rc=0
+        for ((attempt = GITHUB_RUN_ATTEMPT; attempt >= 1; attempt--)); do
+          limit=10m
+          ((attempt < GITHUB_RUN_ATTEMPT)) || limit=0
+          if ! RUN_ID="${GITHUB_RUN_ID}-${attempt}" timeout -s KILL "${limit}" hack/e2e-cloud.sh down; then
+            echo "=== [e2e-cloud] down FAILED or timed out for e2e-${GITHUB_RUN_ID}-${attempt}-${BACKEND}.k8s.local ==="
+            rc=1
+          fi
+        done
+        exit "${rc}"
+
+  # Both backends publish at once, so each can upload an index that's missing the other's run. Summaries are never
+  # deleted, so this one, which the workflow's concurrency keeps from racing other runs', lists every run published.
+  index:
+    name: rebuild the results index
+    needs: e2e
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    environment: aws-integration
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 15
+    steps:
+    - name: Check out code
+      if: ${{ always() }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Assume the integration role
+      if: ${{ always() }}
+      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      with:
+        role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
+        role-session-name: e2e-cloud-${{ github.run_id }}-index
+        aws-region: us-east-2
+
+    - name: Rebuild index.json
+      if: ${{ always() }}
+      run: hack/e2e-cloud.sh index

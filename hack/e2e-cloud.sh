@@ -64,9 +64,9 @@
 #                                               the cluster's admin credentials into it (default: <work dir>/kubeconfig)
 #   AWS_PROFILE           profile               The AWS credentials kops and kubetest2 use (default: unset)
 #   AWS_REGION            region                (default: us-east-2)
-#   KOPS_VERSION          vX.Y.Z                (default: v1.36.2)
+#   KOPS_VERSION          vX.Y.Z                (default: the pin in .github/workflows/ci-e2e-cloud.yml)
 #   KUBERNETES_VERSION    vX.Y.Z                What the cluster runs, no newer than KOPS_VERSION's minor version
-#                                               (default: v1.36.7)
+#                                               (default: the pin in .github/workflows/ci-e2e-cloud.yml)
 #   KOPS_STATE_STORE      s3://bucket           (default: s3://kube-router-kops-state-696277998595, the CI
 #                                               account's)
 #   KOPS_PERMISSIONS_BOUNDARY arn               The permissions boundary up puts on the IAM roles kops creates, which
@@ -116,6 +116,17 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CI_WORKFLOW="${REPO_ROOT}/.github/workflows/ci-e2e-cloud.yml"
+
+# ci_env_default prints a key from the top-level env block of the CI workflow, which pins the kops and Kubernetes
+# versions for the dependency updater, so that local runs use the same ones as CI (like hack/e2e-netpol.sh does)
+ci_env_default() {
+    awk -v key="$1:" '
+        $0 == "env:" { in_env = 1; next }
+        in_env && /^[^[:space:]]/ { exit }
+        in_env && $1 == key { gsub(/"/, "", $2); print $2; exit }
+    ' "${CI_WORKFLOW}"
+}
 
 # ---------------------------------------------------------------------------
 # Configuration (env with defaults)
@@ -126,11 +137,11 @@ RUN_ID_GIVEN="${RUN_ID:-${GITHUB_RUN_ID:-}}"
 RUN_ID="${RUN_ID_GIVEN:-local}"
 E2E_QUIET="${E2E_QUIET:-${GITHUB_ACTIONS:-false}}"
 E2E_ADMIN_ACCESS="${E2E_ADMIN_ACCESS:-}"
-# kube-router-infra scoped the CI role's IAM permissions to what this kops version calls, so recheck them on a bump
-KOPS_VERSION="${KOPS_VERSION:-v1.36.2}"
-# The newest 1.36 patch release, since kops supports Kubernetes up to its own minor version (up checks that, since the
-# kubetest2 deployer turns off kops's own check)
-KUBERNETES_VERSION="${KUBERNETES_VERSION:-v1.36.7}"
+KOPS_VERSION="${KOPS_VERSION:-$(ci_env_default KOPS_VERSION)}"
+# up checks that it's no newer than kops's own minor version, since the kubetest2 deployer turns off kops's own check
+KUBERNETES_VERSION="${KUBERNETES_VERSION:-$(ci_env_default KUBERNETES_VERSION)}"
+: "${KOPS_VERSION:?is unset and not declared in ${CI_WORKFLOW}}"
+: "${KUBERNETES_VERSION:?is unset and not declared in ${CI_WORKFLOW}}"
 CLUSTER_NAME="e2e-${RUN_ID}-${BACKEND}.k8s.local"
 export AWS_REGION="${AWS_REGION:-us-east-2}"
 # Three zones put the workers in three subnets, so that the suite covers kube-router's overlay and not just direct
@@ -196,6 +207,12 @@ validate_config() {
     if [[ ! "${RUN_ID}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
         die "RUN_ID '${RUN_ID}' can only have lowercase letters, digits, and dashes, and no dash at either end"
     fi
+    # A CI dispatch can set both, and install-tools builds download URLs and paths from KOPS_VERSION, which a ../ in it
+    # could point at someone else's release, so we check them before any phase uses them
+    local version
+    for version in "${KOPS_VERSION}" "${KUBERNETES_VERSION}"; do
+        [[ "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Versions have to look like vX.Y.Z, got '${version}'"
+    done
     # kops's tester hands the suite paths under the work dir in an unquoted list of flags
     if [[ "${E2E_WORK_DIR}" == *[[:space:]]* ]]; then
         die "E2E_WORK_DIR can't have whitespace in its path, so point it somewhere without any, got '${E2E_WORK_DIR}'"
@@ -238,7 +255,7 @@ run_phase() {
     # The log's path is built from BACKEND and RUN_ID, so we check them before opening it, and only say what's wrong
     # outside quiet mode, since this output may be public
     if ! (validate_config) > /dev/null 2>&1; then
-        log "${phase} FAILED, since BACKEND, RUN_ID, E2E_WORK_DIR, or KUBECONFIG isn't valid (E2E_QUIET=false says why)"
+        log "${phase} FAILED, since a setting isn't valid (E2E_QUIET=false says which)"
         return 1
     fi
     local logfile="${LOG_DIR}/${phase}.log" start=${SECONDS} rc
