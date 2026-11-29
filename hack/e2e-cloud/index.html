@@ -1,0 +1,116 @@
+<!doctype html>
+<!-- The results site's landing page, which hack/e2e-cloud.sh publish and index upload next to index.json -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kube-router e2e results</title>
+<style>
+  body { font-family: sans-serif; margin: 1.5em; color: #222; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: 2em; }
+  th, td { border-bottom: 1px solid #ddd; padding: 0.3em 0.5em; text-align: left; vertical-align: top; }
+  ul { margin: 0.2em 0; padding-left: 1.2em; }
+  td:first-child, .status { white-space: nowrap; }
+  .status { font-weight: bold; padding: 0.1em 0.4em; border-radius: 3px; color: #fff; background: #666; }
+  .pass { background: #2e7d32; }
+  .fail { background: #c62828; }
+  .infra-failure { background: #8d6e00; }
+  .muted { color: #666; }
+</style>
+</head>
+<body>
+<h1>kube-router e2e results</h1>
+<p>The upstream Kubernetes [sig-network] e2e suite against kube-router on kops clusters, newest run first, for each
+NetworkPolicy backend. A run fails when the kube-router image under test doesn't deploy, or a spec fails that isn't
+on kube-router's expected failures list, and an infra-failure says nothing about kube-router either way (the cluster
+didn't come up, a worker went away during the suite, or the suite didn't finish).</p>
+<p id="message" class="muted">Loading index.json...</p>
+<div id="backends"></div>
+<script>
+"use strict";
+// Everything from index.json goes into the page as text, never as HTML
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = String(text);
+  if (className) node.className = className;
+  return node;
+}
+
+function link(text, href) {
+  const a = el("a", text);
+  a.href = href;
+  return a;
+}
+
+function list(title, names) {
+  const div = el("div");
+  div.append(el("strong", title));
+  const ul = el("ul");
+  for (const name of names) ul.append(el("li", name));
+  div.append(ul);
+  return div;
+}
+
+function row(run) {
+  const tr = el("tr");
+  const status = ["pass", "fail", "infra-failure"].includes(run.status) ? run.status : "";
+  const base = "runs/" + encodeURIComponent(run.dir) + "/";
+  tr.append(el("td", run.finished));
+  tr.appendChild(el("td")).append(el("span", run.status, "status " + status));
+  tr.append(el("td", run.passed + " passed, " + run.failed + " failed (" + run.expected_failures + " expected), " +
+    run.skipped + " skipped"));
+  tr.append(el("td", run.suite_seconds == null ? "-" : Math.round(run.suite_seconds / 60) + "m"));
+  const commit = tr.appendChild(el("td"));
+  if (/^[0-9a-f]{40}$/.test(run.commit)) {
+    commit.append(link(run.commit.slice(0, 8), "https://github.com/cloudnativelabs/kube-router/commit/" + run.commit));
+  } else {
+    commit.textContent = "-";
+  }
+  tr.append(el("td", run.digest ? run.digest.slice(0, 19) : "-"));
+  const links = tr.appendChild(el("td"));
+  links.append(link("summary", base + "summary.json"));
+  // collect only takes suite_seconds from the JUnit, so a run without it has no JUnit to link to
+  if (run.suite_seconds != null) links.append(" ", link("JUnit", base + "junit/junit_01.xml"));
+  const details = tr.appendChild(el("td"));
+  if (run.reason) details.append(el("div", run.reason));
+  if (run.unlisted_failures.length) details.append(list("Failures not on the expected list", run.unlisted_failures));
+  if (run.unexpected_passes.length) {
+    details.append(list("Expected failures that passed, which can come off the list", run.unexpected_passes));
+  }
+  return tr;
+}
+
+function render(index) {
+  const backends = document.getElementById("backends");
+  const names = [...new Set(index.runs.map((run) => run.backend))].sort();
+  for (const name of names) {
+    backends.append(el("h2", name));
+    const table = backends.appendChild(el("table"));
+    const head = table.appendChild(el("tr"));
+    for (const title of ["Finished (UTC)", "Status", "Specs", "Suite", "Commit", "Image", "Files", "Details"]) {
+      head.append(el("th", title));
+    }
+    for (const run of index.runs.filter((run) => run.backend === name)) {
+      // One odd record costs its own row rather than the whole page
+      try {
+        table.append(row(run));
+      } catch (error) {
+        table.appendChild(el("tr")).append(el("td", "Couldn't show " + run.dir + ": " + error.message));
+      }
+    }
+  }
+  document.getElementById("message").textContent = index.runs.length + " runs, as of " + index.generated;
+}
+
+fetch("index.json", { cache: "no-cache" })
+  .then((response) => {
+    if (!response.ok) throw new Error(response.status + " " + response.statusText);
+    return response.json();
+  })
+  .then(render)
+  .catch((error) => {
+    document.getElementById("message").textContent = "Couldn't load index.json: " + error.message;
+  });
+</script>
+</body>
+</html>
