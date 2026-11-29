@@ -7,9 +7,10 @@
 #   install-tools    Install pinned copies of kops, kubetest2, the kubetest2 kops deployer, and the kops tester into
 #                    the work dir. Running it again only installs what's missing.
 #   up               Create the cluster with kubetest2 kops --up and wait until it validates: one on-demand
-#                    m7i.4xlarge control plane node and four spot workers spread across three zones, with API and
-#                    SSH access limited to E2E_ADMIN_ACCESS. It stops if the state store already has a cluster by
-#                    that name, but that's a check rather than a lock, so every run needs a RUN_ID of its own.
+#                    m7i.4xlarge control plane node and four spot workers spread across three zones, with API, SSH,
+#                    and NodePort access limited to E2E_ADMIN_ACCESS. It stops if the state store already has a
+#                    cluster by that name, but that's a check rather than a lock, so every run needs a RUN_ID of its
+#                    own.
 #   deploy           Point the cluster's kube-router DaemonSet at KUBE_ROUTER_IMAGE by digest, add
 #                    --use-nftables-for-netpol=true for nftables, and wait until every kube-router pod is Ready and
 #                    runs that digest. It records what it deployed in <work dir>/image.json, and running it again
@@ -44,10 +45,10 @@
 #   E2E_QUIET             true | false          Write each subcommand's output to <work dir>/logs/<subcommand>.log
 #                                               and only print which one ran and whether it succeeded, since job logs
 #                                               in a public repo are public (default: $GITHUB_ACTIONS, or false)
-#   E2E_ADMIN_ACCESS      a.b.c.d[/32]          The one IPv4 address that up limits the cluster's API and SSH access
-#                                               to. The API load balancer is IPv4 only, so an IPv6 address would
-#                                               lock you out (default: this machine's public IPv4 address, looked up
-#                                               over IPv4)
+#   E2E_ADMIN_ACCESS      a.b.c.d[/32]          The one IPv4 address that up limits the cluster's API, SSH, and
+#                                               NodePort access to. The API load balancer is IPv4 only, so an IPv6
+#                                               address would lock you out (default: this machine's public IPv4
+#                                               address, looked up over IPv4)
 #   KUBECONFIG            path                  A file of its own, never a list or ~/.kube/config, since kops writes
 #                                               the cluster's admin credentials into it (default: <work dir>/kubeconfig)
 #   AWS_PROFILE           profile               The AWS credentials kops and kubetest2 use (default: unset)
@@ -56,6 +57,11 @@
 #   KUBERNETES_VERSION    vX.Y.Z                What the cluster runs, no newer than KOPS_VERSION's minor version
 #                                               (default: v1.36.7)
 #   KOPS_STATE_STORE      s3://bucket           (default: s3://kube-router-kops-state-696277998595, the CI
+#                                               account's)
+#   KOPS_PERMISSIONS_BOUNDARY arn               The permissions boundary up puts on the IAM roles kops creates, which
+#                                               the CI account's role won't create them without. Set it empty to
+#                                               skip it, for an account that doesn't have one (default:
+#                                               arn:aws:iam::696277998595:policy/kube-router-e2e-boundary, the CI
 #                                               account's)
 #   KUBE_ROUTER_IMAGE     repo:tag | repo@sha256:digest
 #                                               What deploy runs. A tag has to be on Docker Hub, and deploy looks it
@@ -112,6 +118,8 @@ export AWS_REGION="${AWS_REGION:-us-east-2}"
 # routing
 KOPS_ZONES="${AWS_REGION}a,${AWS_REGION}b,${AWS_REGION}c"
 export KOPS_STATE_STORE="${KOPS_STATE_STORE:-s3://kube-router-kops-state-696277998595}"
+# No colon, so that setting it empty skips the boundary rather than getting the default
+KOPS_PERMISSIONS_BOUNDARY="${KOPS_PERMISSIONS_BOUNDARY-arn:aws:iam::696277998595:policy/kube-router-e2e-boundary}"
 # Set but empty, since the kubetest2 kops deployer creates a discovery bucket when the variable is unset, and passes
 # any other value to kops create cluster as a discovery store
 export KOPS_DISCOVERY_STORE=""
@@ -479,6 +487,14 @@ kops_kubetest2() {
         --node-count=4
         --node-size="m7i.2xlarge,m6i.2xlarge,m5.2xlarge"
     )
+    if [[ -n "${KOPS_PERMISSIONS_BOUNDARY}" ]]; then
+        create_args+=(--set="spec.iam.permissionsBoundary=${KOPS_PERMISSIONS_BOUNDARY}")
+    fi
+    # Only up sets node_port_access. The deployer always adds nodePortAccess=0.0.0.0/0 ahead of our create args, and
+    # kops's --set replaces the list entry at an index rather than adding one, so that's the only entry left.
+    if [[ -n "${node_port_access:-}" ]]; then
+        create_args+=(--set="spec.nodePortAccess[0]=${node_port_access}")
+    fi
     # kops create cluster has no flags for spot, so the deployer sets these on every worker group with kops edit
     # instancegroup --set, before anything gets created
     local spot=(
@@ -544,12 +560,12 @@ provider_kops_up() {
     fi
     local wait=20m
     # In quiet mode this only goes to the log, so the address stays out of public job logs
-    log "Creating ${CLUSTER_NAME} with Kubernetes ${KUBERNETES_VERSION} in ${KOPS_ZONES}, with API and SSH access" \
-        "limited to ${admin_access}"
+    log "Creating ${CLUSTER_NAME} with Kubernetes ${KUBERNETES_VERSION} in ${KOPS_ZONES}, with API, SSH, and" \
+        "NodePort access limited to ${admin_access}"
     # The deployer passes this to kops create cluster as --admin-access, which kops also uses for SSH, since we don't
     # set --ssh-access
-    if ! kops_kubetest2 --up --kubernetes-version="${KUBERNETES_VERSION}" --validation-wait="${wait}" \
-        --admin-access="${admin_access}"; then
+    if ! node_port_access="${admin_access}" kops_kubetest2 --up --kubernetes-version="${KUBERNETES_VERSION}" \
+        --validation-wait="${wait}" --admin-access="${admin_access}"; then
         die "kubetest2 kops --up failed for ${CLUSTER_NAME} (a cluster that doesn't validate within ${wait} counts)," \
             "see its output above"
     fi
