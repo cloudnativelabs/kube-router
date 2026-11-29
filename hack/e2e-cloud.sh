@@ -29,6 +29,10 @@
 #                    cut short or never got past its setup, or a worker went away during it, fail when deploy failed
 #                    or a spec failed that isn't in hack/e2e-cloud/expected-failures.txt, and pass otherwise. It
 #                    never talks to the cluster or AWS, and it succeeds whenever it writes summary.json.
+#   publish          Upload collect's results to runs/<date>-<RUN_ID>-<BACKEND>/ in E2E_RESULTS_BUCKET, then do what
+#                    index does. It refuses when collect didn't write a summary.json, and it never deletes anything.
+#   index            Rebuild index.json from every runs/*/summary.json in E2E_RESULTS_BUCKET, upload it along with
+#                    hack/e2e-cloud/index.html, which renders it, and have CloudFront drop its cached copy of the page.
 #   down             Delete the cluster with kubetest2 kops --down, or with kops itself if that fails, and fail if
 #                    the cluster may still exist. It's fine to run when there's no cluster, so CI always runs it.
 #
@@ -70,6 +74,10 @@
 #                                               skip it, for an account that doesn't have one (default:
 #                                               arn:aws:iam::696277998595:policy/kube-router-e2e-boundary, the CI
 #                                               account's)
+#   E2E_RESULTS_BUCKET    bucket                Where publish and index put the results site (default:
+#                                               kube-router-e2e-results-696277998595, the CI account's)
+#   E2E_RESULTS_DISTRIBUTION id                 The CloudFront distribution in front of it (default: E1HXXY966V93F1,
+#                                               the CI account's, served at https://d17ytqjn3lbc16.cloudfront.net)
 #   KUBE_ROUTER_IMAGE     repo:tag | repo@sha256:digest
 #                                               What deploy runs. A tag has to be on Docker Hub, and deploy looks it
 #                                               up once and uses its digest, while a digest can be from any registry
@@ -102,8 +110,8 @@
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh down
 #
 # install-tools needs go, git, and curl, up also needs ssh-keygen for the cluster's SSH key, deploy needs curl, jq,
-# and kubectl, test needs jq and kubectl, collect needs jq, and nothing needs sudo, since every tool we install lands
-# in the work dir.
+# and kubectl, test needs jq and kubectl, collect needs jq, publish and index need jq, gzip, and the aws CLI, and
+# nothing needs sudo, since every tool we install lands in the work dir.
 
 set -euo pipefail
 
@@ -131,6 +139,8 @@ KOPS_ZONES="${AWS_REGION}a,${AWS_REGION}b,${AWS_REGION}c"
 export KOPS_STATE_STORE="${KOPS_STATE_STORE:-s3://kube-router-kops-state-696277998595}"
 # No colon, so that setting it empty skips the boundary rather than getting the default
 KOPS_PERMISSIONS_BOUNDARY="${KOPS_PERMISSIONS_BOUNDARY-arn:aws:iam::696277998595:policy/kube-router-e2e-boundary}"
+E2E_RESULTS_BUCKET="${E2E_RESULTS_BUCKET:-kube-router-e2e-results-696277998595}"
+E2E_RESULTS_DISTRIBUTION="${E2E_RESULTS_DISTRIBUTION:-E1HXXY966V93F1}"
 # Set but empty, since the kubetest2 kops deployer creates a discovery bucket when the variable is unset, and passes
 # any other value to kops create cluster as a discovery store
 export KOPS_DISCOVERY_STORE=""
@@ -841,6 +851,76 @@ print_summary() {
             "  \(.unexpected_passes[])" end' "${RESULTS_DIR}/summary.json"
 }
 
+# upload <file> <key> <content type> <cache control> [aws s3 cp flags] puts one file in E2E_RESULTS_BUCKET, quietly,
+# since the CLI's progress lines would print the bucket for every file
+upload() {
+    aws s3 cp --only-show-errors "$1" "s3://${E2E_RESULTS_BUCKET}/$2" --content-type "$3" --cache-control "$4" "${@:5}"
+}
+
+# A run's files never change once they're published, so browsers and CloudFront can keep them for good
+cmd_publish() {
+    require_run_id
+    local summary="${RESULTS_DIR}/summary.json" junit="${RESULTS_DIR}/junit/junit_01.xml" dir
+    local forever="public, max-age=31536000, immutable"
+    # collect removes summary.json first and writes it last, so it's only here when collect finished
+    [[ -s "${summary}" ]] || die "There's no ${summary#"${REPO_ROOT}/"}, since collect didn't finish, so there's" \
+        "nothing to publish"
+    dir="runs/$(jq -r '"\(.finished[0:10])-\(.run_id)-\(.backend)"' "${summary}")"
+    # The summary goes last, since it's what puts the run in the index, which links the JUnit
+    if [[ -s "${junit}" ]]; then
+        # It's mostly skipped specs, so it shrinks about 20 times, and browsers unzip it and show it as XML as usual
+        mkdir -p "${E2E_WORK_DIR}/publish"
+        gzip -9c "${junit}" > "${E2E_WORK_DIR}/publish/junit_01.xml.gz"
+        upload "${E2E_WORK_DIR}/publish/junit_01.xml.gz" "${dir}/junit/junit_01.xml" application/xml "${forever}" \
+            --content-encoding gzip
+    fi
+    upload "${summary}" "${dir}/summary.json" application/json "${forever}"
+    log "Published ${dir}/"
+    publish_index
+}
+
+cmd_index() {
+    publish_index
+}
+
+# publish_index rebuilds index.json, newest run first, and uploads it with index.html. Two backends publishing at once
+# can each upload an index that's missing the other's run, which is why the workflow should run index once more after
+# both.
+publish_index() {
+    local scratch="${E2E_WORK_DIR}/index" summary dir id
+    # A file that isn't exactly one object with a known status and a finish time isn't one collect wrote, so we leave
+    # it out. jq reads the whole file first, so that one with junk after its object adds nothing.
+    # shellcheck disable=SC2016 # $dir is jq's, not the shell's
+    local record='select(length == 1) | .[0]
+        | select((.status | IN("pass", "fail", "infra-failure")) and (.finished | type) == "string")
+        | {dir: $dir, backend, status, reason, commit, digest, finished, suite_seconds, passed, failed, skipped,
+            unlisted_failures: (.unlisted_failures // []), expected_failures: (.expected_failures // [] | length),
+            unexpected_passes: (.unexpected_passes // [])}'
+    rm -rf "${scratch}"
+    mkdir -p "${scratch}"
+    aws s3 sync --only-show-errors "s3://${E2E_RESULTS_BUCKET}/runs/" "${scratch}/runs" --exclude '*' \
+        --include '*/summary.json'
+    : > "${scratch}/runs.jsonl"
+    for summary in "${scratch}"/runs/*/summary.json; do
+        [[ -e "${summary}" ]] || continue
+        dir="${summary%/summary.json}"
+        dir="${dir##*/}"
+        if ! jq -sec --arg dir "${dir}" "${record}" "${summary}" >> "${scratch}/runs.jsonl" 2> /dev/null; then
+            log "Skipping runs/${dir}/summary.json, which isn't a summary collect wrote"
+        fi
+    done
+    jq -s --arg generated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{generated: $generated, runs: (sort_by(.finished, .dir) | reverse)}' "${scratch}/runs.jsonl" \
+        > "${scratch}/index.json"
+    upload "${scratch}/index.json" index.json application/json no-cache
+    upload "${REPO_ROOT}/hack/e2e-cloud/index.html" index.html "text/html; charset=utf-8" "public, max-age=300"
+    # Most visitors load the page as /, the distribution's default root object, so we drop that copy too
+    id="$(aws cloudfront create-invalidation --distribution-id "${E2E_RESULTS_DISTRIBUTION}" --paths / /index.html \
+        --query Invalidation.Id --output text)"
+    log "Uploaded index.json with $(jq '.runs | length' "${scratch}/index.json") runs, and index.html, and asked" \
+        "CloudFront to drop its cached copy of the page (invalidation ${id})"
+}
+
 cmd_down() {
     require_run_id
     provider down
@@ -861,10 +941,12 @@ case "${SUBCOMMAND}" in
         run_phase collect
         print_summary
         ;;
+    publish) run_phase publish ;;
+    index) run_phase index ;;
     down) run_phase down ;;
     *)
         echo "Unknown subcommand: '${SUBCOMMAND}'" >&2
-        echo "Usage: $0 {install-tools|up|deploy|test|collect|down}" >&2
+        echo "Usage: $0 {install-tools|up|deploy|test|collect|publish|index|down}" >&2
         exit 1
         ;;
 esac
