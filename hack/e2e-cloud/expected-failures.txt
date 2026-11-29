@@ -1,0 +1,75 @@
+# The upstream e2e specs we expect to fail when hack/e2e-cloud.sh runs them against kube-router, which collect reads
+# to decide whether a run failed. A listed spec that fails doesn't fail the job, but any failure that isn't listed
+# does, and a listed spec that passes is reported as an unexpected pass (unless it's marked flaky), without failing the
+# job, so that someone can take it off the list.
+#
+# Each entry is one line with the spec's exact JUnit testcase name, [It] included, copied from junit_01.xml rather than
+# retyped. Up to two optional words can come before the name, in this order, each followed by a single space:
+#
+#   flaky               The spec only fails now and then, so its failure doesn't fail the job and its pass isn't
+#                       reported as an unexpected pass
+#   iptables|nftables   The entry only covers that backend, so the same failure on the other one still fails the job,
+#                       while an entry without one covers both
+#
+# Every testcase name starts with "[" (ginkgo puts the node type first), so these words can't be mistaken for part of
+# a name, as in "flaky iptables [It] [sig-network] ...". Lines starting with # and blank lines are ignored.
+#
+# The entries are in four sections: valid failures (the spec is right, but fails here for reasons outside
+# kube-router), kube-router gaps (features it doesn't implement yet), suspected kube-router bugs (the evidence points
+# at kube-router itself), and suspected flakes (each failed once in three runs, so it's scoped and marked flaky).
+# We seeded the list from three runs of each backend with kops v1.36.2 and Kubernetes v1.36.7 in November 2026, and
+# every entry's comment says what fails, the evidence, and what would let it come off.
+
+# ---------------------------------------------------------------------------
+# Valid failures: the spec is right, and fails here for reasons outside kube-router
+# ---------------------------------------------------------------------------
+
+# The service never gets a load balancer, since AWS's default one can't do UDP ("Protocol UDP not supported by
+# LoadBalancer"), so it times out after about 902s on both backends in every run. Comes off once the provider gives
+# UDP services a load balancer.
+[It] [sig-network] LoadBalancers [Feature:LoadBalancer] should be able to preserve UDP traffic when server pod cycles for a LoadBalancer service on different nodes
+# The service never gets a load balancer, since AWS's default one can't do UDP ("Protocol UDP not supported by
+# LoadBalancer"), so it times out after about 902s on both backends in every run. Comes off once the provider gives
+# UDP services a load balancer.
+[It] [sig-network] LoadBalancers [Feature:LoadBalancer] should be able to preserve UDP traffic when server pod cycles for a LoadBalancer service on the same nodes
+
+# ---------------------------------------------------------------------------
+# kube-router gaps: features kube-router doesn't implement yet
+# ---------------------------------------------------------------------------
+
+# kube-router's proxy doesn't read EndpointSlice zone hints, so requests don't stay in their zone within 2m
+# (topology_hints.go:197) on both backends in every run. Comes off once kube-router routes by topology hints.
+[It] [sig-network] Topology Hints should distribute endpoints evenly
+# kube-router's proxy doesn't read EndpointSlice zone hints, so the client's requests reach a server in another zone
+# (timing out after 120s) on both backends in every run. Comes off once kube-router honors PreferClose.
+[It] [sig-network] Traffic Distribution should route traffic to an endpoint in the same zone when using PreferClose
+# kube-router's proxy doesn't read EndpointSlice zone hints, so the client's requests reach a server in another zone
+# (timing out after 120s) on both backends in every run. Comes off once kube-router honors PreferSameZone.
+[It] [sig-network] Traffic Distribution should route traffic to an endpoint in the same zone when using PreferSameZone
+# kube-router's proxy doesn't read EndpointSlice node hints, so the client's requests reach a server on another node
+# (timing out after 120s) on both backends in every run. Comes off once kube-router honors PreferSameNode.
+[It] [sig-network] Traffic Distribution should route traffic to an endpoint on the same node when using PreferSameNode and fall back when the endpoint becomes unavailable
+
+# ---------------------------------------------------------------------------
+# Suspected kube-router bugs: the evidence points at kube-router itself
+# ---------------------------------------------------------------------------
+
+# kube-router serves the health check node port itself, and the spec's curl to it got no answer ("expected response
+# containing 200 OK: context deadline exceeded") on both backends in every run. kops skips it below 1.38 for RHEL
+# hostnames, which these nodes don't have. Comes off once kube-router's health check node port answers here.
+[It] [sig-network] Services should implement NodePort and HealthCheckNodePort correctly when ExternalTrafficPolicy changes
+# Failed once in three iptables runs when the allowed egress came back REFUSED on both tries ("Had 1 wrong results in
+# reachability matrix"), which looks like a policy sync race, and passed in every other run on both backends. Comes
+# off once that race is found and fixed, or after enough clean iptables runs to rule it out.
+flaky iptables [It] [sig-network] Netpol NetworkPolicy between server and client should allow egress access to server in CIDR block [Feature:NetworkPolicy]
+
+# ---------------------------------------------------------------------------
+# Suspected flakes: each failed once in three runs, so they're scoped to the backend they failed on and marked flaky
+# ---------------------------------------------------------------------------
+
+# Failed once in three iptables runs when kubectl exec into its client pod hung for about 16 minutes and got no
+# answers ("received []"), and passed in every other run on both backends. Comes off after a few clean iptables runs.
+flaky iptables [It] [sig-network] Services should be able to up and down services
+# Failed once in three nftables runs when the API server's load balancer reset the connection that created a policy, so
+# it never got to test kube-router, and passed in every other run on both backends. Comes off after a few clean runs.
+flaky nftables [It] [sig-network] Netpol NetworkPolicy between server and client should enforce multiple, stacked policies with overlapping podSelectors [Feature:NetworkPolicy]
