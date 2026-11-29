@@ -69,9 +69,9 @@
 #                                               and gets used as is (default: cloudnativelabs/kube-router-git:master,
 #                                               which kube-router's CI pushes on every merge)
 #   E2E_FOCUS             regex                 The specs test runs (default: \[sig-network\])
-#   E2E_SKIP              regex                 The specs test skips (default: the list under Configuration below,
-#                                               modeled on how kops runs these specs in its own CI, plus the IPv6
-#                                               and dual-stack specs an IPv4-only cluster can't pass)
+#   E2E_SKIP              regex                 The specs test skips, replacing hack/e2e-cloud/skips.txt entirely
+#                                               (default: the regexes in that file, joined with |, each with a
+#                                               comment saying why)
 #   E2E_SKIP_EXTRA        regex                 More specs to skip, added to E2E_SKIP with a | (default: none)
 #   E2E_PROCS             N                     How many specs test runs at once (default: 25, like kops's own jobs)
 #
@@ -125,15 +125,11 @@ KOPS_PERMISSIONS_BOUNDARY="${KOPS_PERMISSIONS_BOUNDARY-arn:aws:iam::696277998595
 export KOPS_DISCOVERY_STORE=""
 KUBE_ROUTER_IMAGE="${KUBE_ROUTER_IMAGE:-cloudnativelabs/kube-router-git:master}"
 NFTABLES_FLAG="--use-nftables-for-netpol=true"
-# kube-router-infra's docs/integration-pipeline.md lists the same regexes, so keep the two in sync
+# kube-router-infra's docs/integration-pipeline.md covers the focus and skips too, so update it when they change
 E2E_FOCUS="${E2E_FOCUS:-\[sig-network\]}"
-if [[ -z "${E2E_SKIP:-}" ]]; then
-    E2E_SKIP='\[Slow\]|\[Serial\]|\[Disruptive\]|\[Flaky\]|\[HPA\]|Dashboard|RuntimeClass|RuntimeHandler|KubeProxy'
-    E2E_SKIP+='|kube-proxy|\[Feature:ServiceCIDRs\]|\[Feature:Example\]|\[Feature:Networking-Performance\]'
-    # The clusters are IPv4-only, so we skip the specs that need IPv6 ("ipv6" or "ipv4,v6") or a dual-stack node, but
-    # keep the [Feature:IPv6DualStack] specs that only use IPv4
-    E2E_SKIP+='|\[Feature:Networking-IPv6\]|\[Feature:IPv6DualStack\].*(v6|dual-stack)'
-fi
+E2E_SKIP="${E2E_SKIP:-}"
+# Only test reads it, so that the other subcommands don't depend on it
+SKIPS_FILE="${REPO_ROOT}/hack/e2e-cloud/skips.txt"
 E2E_SKIP_EXTRA="${E2E_SKIP_EXTRA:-}"
 E2E_PROCS="${E2E_PROCS:-25}"
 
@@ -662,6 +658,16 @@ cmd_test() {
     # A previous attempt's results would pass for this one's, so they go before anything here can fail
     local report="${ARTIFACTS}/junit_01.xml"
     rm -f "${report}" "${TEST_DIR}"/{workers-before.json,workers-after.json,exit-code}
+    # E2E_SKIP replaces the file rather than adding to it, while E2E_SKIP_EXTRA adds to whichever one we use
+    local skip="${E2E_SKIP}" line
+    if [[ -z "${skip}" ]]; then
+        [[ -r "${SKIPS_FILE}" ]] || die "Couldn't read ${SKIPS_FILE#"${REPO_ROOT}/"}, which has the default skips"
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            [[ "${line}" != *[^[:space:]]* || "${line}" == \#* ]] || skip+="${skip:+|}${line}"
+        done < "${SKIPS_FILE}"
+        [[ -n "${skip}" ]] || die "${SKIPS_FILE#"${REPO_ROOT}/"} has no skips in it, only comments and blank lines"
+    fi
+    skip+="${E2E_SKIP_EXTRA:+|${E2E_SKIP_EXTRA}}"
     # The suite uses KUBECONFIG's current context rather than kctl's --context, so it has to be our cluster
     local context
     context="$(kctl config current-context 2> /dev/null || true)"
@@ -675,7 +681,7 @@ cmd_test() {
         die "Couldn't read the Kubernetes version ${CLUSTER_NAME} runs, see kubectl's error above"
     mkdir -p "${TEST_DIR}"
     record_workers before || die "Couldn't list the worker nodes on ${CLUSTER_NAME}, see kubectl's error above"
-    local skip="${E2E_SKIP}${E2E_SKIP_EXTRA:+|${E2E_SKIP_EXTRA}}" rc=0
+    local rc=0
     log "Running the specs matching '${E2E_FOCUS}' from the ${version} test package, ${E2E_PROCS} at a time," \
         "skipping '${skip}'"
     # Like kops's own jobs, we give the suite an hour and don't retry flaky specs, and ginkgo still writes the JUnit

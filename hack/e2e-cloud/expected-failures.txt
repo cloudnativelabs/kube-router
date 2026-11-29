@@ -24,14 +24,7 @@
 # Valid failures: the spec is right, and fails here for reasons outside kube-router
 # ---------------------------------------------------------------------------
 
-# The service never gets a load balancer, since AWS's default one can't do UDP ("Protocol UDP not supported by
-# LoadBalancer"), so it times out after about 902s on both backends in every run. Comes off once the provider gives
-# UDP services a load balancer.
-[It] [sig-network] LoadBalancers [Feature:LoadBalancer] should be able to preserve UDP traffic when server pod cycles for a LoadBalancer service on different nodes
-# The service never gets a load balancer, since AWS's default one can't do UDP ("Protocol UDP not supported by
-# LoadBalancer"), so it times out after about 902s on both backends in every run. Comes off once the provider gives
-# UDP services a load balancer.
-[It] [sig-network] LoadBalancers [Feature:LoadBalancer] should be able to preserve UDP traffic when server pod cycles for a LoadBalancer service on the same nodes
+# None right now. A spec that can't pass here at all, and only costs time waiting, belongs in skips.txt instead.
 
 # ---------------------------------------------------------------------------
 # kube-router gaps: features kube-router doesn't implement yet
