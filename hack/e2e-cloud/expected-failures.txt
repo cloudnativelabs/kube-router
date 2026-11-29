@@ -24,7 +24,10 @@
 # Valid failures: the spec is right, and fails here for reasons outside kube-router
 # ---------------------------------------------------------------------------
 
-# None right now. A spec that can't pass here at all, and only costs time waiting, belongs in skips.txt instead.
+# The spec expects each node's Hostname address (its i-....us-east-2.compute.internal private DNS name), but the
+# hostNetwork endpoint answers with the OS's short hostname ("received unexpected responses") on both backends in
+# every run. Comes off when those two match, or when the e2e framework's EndpointHostnames stops using that address.
+[It] [sig-network] Networking Granular Checks: Services should function for service endpoints using hostNetwork
 
 # ---------------------------------------------------------------------------
 # kube-router gaps: features kube-router doesn't implement yet
@@ -42,6 +45,16 @@
 # kube-router's proxy doesn't read EndpointSlice node hints, so the client's requests reach a server on another node
 # (timing out after 120s) on both backends in every run. Comes off once kube-router honors PreferSameNode.
 [It] [sig-network] Traffic Distribution should route traffic to an endpoint on the same node when using PreferSameNode and fall back when the endpoint becomes unavailable
+# kube-router's proxy doesn't read EndpointSlice zone hints, so requests from client-0 reach a server outside its zone
+# (timing out after 120s) on both backends in every run. Comes off once kube-router implements trafficDistribution.
+[It] [sig-network] Traffic Distribution should route traffic correctly between pods on multiple nodes when using PreferClose
+# kube-router's proxy doesn't read EndpointSlice zone hints, so requests from client-0 reach a server outside its zone
+# (timing out after 120s) on both backends in every run. Comes off once kube-router implements trafficDistribution.
+[It] [sig-network] Traffic Distribution should route traffic correctly between pods on multiple nodes when using PreferSameZone
+# kube-router's proxy doesn't read EndpointSlice node or zone hints, so requests from client-0 reach a server on
+# another node (timing out after 120s) on both backends in every run. Comes off once kube-router implements
+# trafficDistribution.
+[It] [sig-network] Traffic Distribution should route traffic to an endpoint on the same node or fall back to same zone when using PreferSameNode
 
 # ---------------------------------------------------------------------------
 # Suspected kube-router bugs: the evidence points at kube-router itself
