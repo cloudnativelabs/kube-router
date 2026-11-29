@@ -7,7 +7,7 @@
 #   install-tools    Install pinned copies of kops, kubetest2, the kubetest2 kops deployer, and the kops tester into
 #                    the work dir. Running it again only installs what's missing.
 #   up               Create the cluster with kubetest2 kops --up and wait until it validates: one on-demand
-#                    m7i.4xlarge control plane node and four spot workers spread across three zones, with API, SSH,
+#                    m7i.4xlarge control plane node and six spot workers, two in each of three zones, with API, SSH,
 #                    and NodePort access limited to E2E_ADMIN_ACCESS. It stops if the state store already has a
 #                    cluster by that name, but that's a check rather than a lock, so every run needs a RUN_ID of its
 #                    own.
@@ -480,8 +480,10 @@ kops_kubetest2() {
         --dns=none
         --zones="${KOPS_ZONES}"
         --control-plane-size=m7i.4xlarge
-        --node-count=4
-        --node-size="m7i.2xlarge,m6i.2xlarge,m5.2xlarge"
+        # Two per zone, since kops's tester passes the last worker group's size as -num-nodes and some specs need two,
+        # and 4 vCPU each, so that both backends still fit in the CI account's 64 vCPU spot quota
+        --node-count=6
+        --node-size="m7i.xlarge,m6i.xlarge,m5.xlarge"
     )
     if [[ -n "${KOPS_PERMISSIONS_BOUNDARY}" ]]; then
         create_args+=(--set="spec.iam.permissionsBoundary=${KOPS_PERMISSIONS_BOUNDARY}")

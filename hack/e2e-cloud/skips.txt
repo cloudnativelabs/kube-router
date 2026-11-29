@@ -32,10 +32,11 @@ RuntimeHandler
 # tell us about the instance types
 \[Feature:Networking-Performance\]
 
-# The clusters are IPv4-only, so we skip the specs that need IPv6 ("ipv6" or "ipv4,v6") or a dual-stack node, but
-# keep the [Feature:IPv6DualStack] specs that only use IPv4. They come back with an IPv6 or dual-stack provider.
+# The clusters are IPv4-only, so we skip the specs that need IPv6 ("ipv6" or "ipv4,v6"), a dual-stack node, or a
+# Secondary IP Family, but keep the [Feature:IPv6DualStack] specs that only use IPv4. They come back with an IPv6 or
+# dual-stack provider.
 \[Feature:Networking-IPv6\]
-\[Feature:IPv6DualStack\].*(v6|dual-stack)
+\[Feature:IPv6DualStack\].*(v6|dual-stack|Secondary IP Family)
 
 # AWS's default load balancer can't do UDP ("Protocol UDP not supported by LoadBalancer"), so each of these waits out
 # its 902s timeout for a load balancer that never comes. They come back once the provider gives UDP services one.
