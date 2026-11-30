@@ -37,8 +37,20 @@ var semverRangeRe = regexp.MustCompile(`^~?v?\d+\.\d+`)
 // example) carry versions too, and they used to get overwritten with the Go version.
 const goVersionEnvKey = "GO_VERSION"
 
-// UpdateCIEnv processes all YAML files in paths and updates Docker image values
-// and Go version values found in top-level env: blocks.
+// ciEnvToolRepo maps the env keys we update from GitHub releases to their repos. Other _VERSION keys are left alone,
+// since KIND_VERSION, for example, has to move together with a kind node image that's pinned separately.
+var ciEnvToolRepo = map[string]string{
+	"KOPS_VERSION":       "kubernetes/kops",
+	"KUBERNETES_VERSION": "kubernetes/kubernetes",
+}
+
+// ReleaseFinder looks up the latest release of a GitHub repo (owner/repo) within a constraint.
+type ReleaseFinder interface {
+	LatestRelease(repo, constraint string) (string, error)
+}
+
+// UpdateCIEnv processes all YAML files in paths and updates Docker image values,
+// Go version values, and mapped tool versions found in top-level env: blocks.
 // Only files that contain a top-level "env:" section are modified.
 //
 // resolvedGoVersion, if non-empty, is used as the authoritative Go version
@@ -49,6 +61,7 @@ func UpdateCIEnv(
 	lf *config.LockFile,
 	docker *registry.DockerClient,
 	goClient *registry.GoVersionClient,
+	gh ReleaseFinder,
 	resolvedGoVersion string,
 	categories Categories,
 	dryRun bool,
@@ -58,7 +71,7 @@ func UpdateCIEnv(
 	var warnings []string
 
 	for _, path := range paths {
-		result, w, err := updateCIEnvFile(path, lf, docker, goClient, resolvedGoVersion, categories, dryRun, verbose)
+		result, w, err := updateCIEnvFile(path, lf, docker, goClient, gh, resolvedGoVersion, categories, dryRun, verbose)
 		warnings = append(warnings, w...)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("skipping %s: %v", path, err))
@@ -76,6 +89,7 @@ func updateCIEnvFile(
 	lf *config.LockFile,
 	docker *registry.DockerClient,
 	goClient *registry.GoVersionClient,
+	gh ReleaseFinder,
 	resolvedGoVersion string,
 	categories Categories,
 	dryRun bool,
@@ -180,6 +194,18 @@ func updateCIEnvFile(
 			}
 
 			updated := prefix + latest
+			if verbose && updated != value {
+				fmt.Printf("  %s (env): %s -> %s\n", path, value, updated)
+			}
+			lines[i] = preamble + openQuote + updated + closeQuote + trailingComment
+
+		} else if repo, ok := ciEnvToolRepo[key]; ok && categories.Tools {
+			latest, err := gh.LatestRelease(repo, lf.GetConstraint(repoBaseName(repo)))
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("skipping %s in %s: %v", key, path, err))
+				continue
+			}
+			updated := matchVPrefix(value, latest)
 			if verbose && updated != value {
 				fmt.Printf("  %s (env): %s -> %s\n", path, value, updated)
 			}
