@@ -1,5 +1,6 @@
-# Runs the upstream Kubernetes [sig-network] e2e suite against kube-router's master image on kops clusters in the CI
-# AWS account, one per NetworkPolicy backend, and publishes the results to https://d17ytqjn3lbc16.cloudfront.net.
+# Runs the upstream Kubernetes [sig-network] e2e suite against kube-router's master image, or one built from another
+# git ref, on kops clusters in the CI AWS account, one per NetworkPolicy backend, and publishes the results to
+# https://d17ytqjn3lbc16.cloudfront.net.
 # hack/e2e-cloud.sh does the work, so a maintainer can run the same phases from their own machine.
 name: ci-e2e-cloud
 
@@ -8,6 +9,14 @@ name: ci-e2e-cloud
 on:
   workflow_dispatch:
     inputs:
+      git_ref:
+        description: >-
+          Branch, tag, commit, or pull/<number>/head to build and test (empty for master's published image). Only the
+          image comes from it, and the workflow and its scripts always come from the branch the run is started on.
+          That ref's kube-router runs privileged on the clusters' nodes, with their AWS roles, so review a fork's pull
+          request before dispatching it.
+        type: string
+        default: ""
       kubernetes_version:
         description: Kubernetes version for the clusters, like v1.36.7 (empty for the KUBERNETES_VERSION pin below)
         type: string
@@ -43,20 +52,167 @@ env:
   KOPS_VERSION: "v1.36.2"
   KUBERNETES_VERSION: "v1.36.7"
   GO_VERSION: "~1.27.3"
+  # Keep these in sync with ci.yml; update-deps will pin the SHAs.
+  BUILDTIME_BASE: "golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb"
+  RUNTIME_BASE: "alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
 
 jobs:
-  # Both backends test the same image, so we resolve the moving master tag to a digest once
+  # A git_ref image takes three jobs, so that its code never runs on an Actions runner that has credentials:
+  #   ecr    resolves git_ref to a commit through GitHub's API, then looks for an image already pushed under it
+  #   build  checks that commit out and builds it into a tarball with a read-only GITHUB_TOKEN, no AWS credentials or
+  #          OIDC token, and no cache, since the runtime token that its node actions get (as in every job) can write one
+  #   push   assumes the role and pushes the tarball with fixed commands, running nothing from it
+  ecr:
+    name: look up the git_ref image
+    if: ${{ inputs.git_ref != '' }}
+    runs-on: ubuntu-latest
+    environment: aws-integration
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+      digest: ${{ steps.lookup.outputs.digest }}
+    steps:
+    - name: Resolve git_ref to a commit
+      id: ref
+      env:
+        GIT_REF: ${{ inputs.git_ref }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Encoded, so that a URL delimiter in the input, like the # Git allows in branch names, can't pick another ref
+        ref="$(jq -rn --arg ref "${GIT_REF}" '$ref | @uri')"
+        sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${ref}" --jq .sha)"
+        [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "'${GIT_REF}' resolved to '${sha}'" >&2; exit 1; }
+        echo "${GIT_REF} is ${sha}"
+        echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+    - name: Assume the integration role
+      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      with:
+        role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
+        role-session-name: e2e-cloud-${{ github.run_id }}-ecr
+        aws-region: us-east-2
+
+    # Tags are immutable, so a commit that already has an image keeps it, and we skip the build
+    - name: Look for an image built from that commit
+      id: lookup
+      env:
+        SHA: ${{ steps.ref.outputs.sha }}
+      run: |
+        if digest="$(aws ecr describe-images --repository-name kube-router-e2e --image-ids "imageTag=${SHA}" \
+          --query 'imageDetails[0].imageDigest' --output text 2>&1)"; then
+          echo "Reusing kube-router-e2e:${SHA}, which is ${digest}"
+        elif [[ "${digest}" == *ImageNotFoundException* ]]; then
+          echo "There's no kube-router-e2e:${SHA} yet, so we build it"
+          digest=""
+        else
+          echo "${digest}" >&2
+          exit 1
+        fi
+        echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: build the git_ref image
+    needs: ecr
+    if: ${{ needs.ecr.outputs.digest == '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+    - name: Check out git_ref
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        ref: ${{ needs.ecr.outputs.sha }}
+        persist-credentials: false
+
+    # amd64 only, the way ci-container.yml builds pull requests' images
+    - name: Build the image
+      env:
+        SHA: ${{ needs.ecr.outputs.sha }}
+      run: |
+        docker buildx build --platform linux/amd64 --provenance=false --load --tag "kube-router-e2e:${SHA}" \
+          --build-arg "BUILDTIME_BASE=${BUILDTIME_BASE}" --build-arg "RUNTIME_BASE=${RUNTIME_BASE}" .
+        docker save --output "${RUNNER_TEMP}/kube-router-e2e.tar" "kube-router-e2e:${SHA}"
+
+    - name: Hand the image to the push job
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      with:
+        name: kube-router-e2e-image
+        path: ${{ runner.temp }}/kube-router-e2e.tar
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 1
+
+  push:
+    name: push the git_ref image
+    needs: [ecr, build]
+    runs-on: ubuntu-latest
+    environment: aws-integration
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+    - name: Fetch the image
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+      with:
+        name: kube-router-e2e-image
+        path: ${{ runner.temp }}
+
+    - name: Assume the integration role
+      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      with:
+        role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
+        role-session-name: e2e-cloud-${{ github.run_id }}-push
+        aws-region: us-east-2
+
+    - name: Push it to the e2e ECR repository
+      id: push
+      env:
+        SHA: ${{ needs.ecr.outputs.sha }}
+        # Where git_ref images go, tagged with their commit and kept for 14 days. Not in the top-level env, since
+        # update-deps would take it for an image to pin there.
+        ECR_REPOSITORY: "696277998595.dkr.ecr.us-east-2.amazonaws.com/kube-router-e2e"
+      run: |
+        aws ecr get-login-password | docker login --username AWS --password-stdin "${ECR_REPOSITORY%%/*}"
+        docker load --input "${RUNNER_TEMP}/kube-router-e2e.tar"
+        docker tag "kube-router-e2e:${SHA}" "${ECR_REPOSITORY}:${SHA}"
+        docker push "${ECR_REPOSITORY}:${SHA}"
+        digest="$(aws ecr describe-images --repository-name kube-router-e2e --image-ids "imageTag=${SHA}" \
+          --query 'imageDetails[0].imageDigest' --output text)"
+        echo "Pushed kube-router-e2e:${SHA}, which is ${digest}"
+        echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+  # Both backends test the same image, so we resolve master's moving tag to a digest once, or take the git_ref one
   image:
-    name: resolve the master image
+    name: pick the image under test
+    needs: [ecr, push]
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       image: ${{ steps.resolve.outputs.image }}
       commit: ${{ steps.resolve.outputs.commit }}
     steps:
-    - name: Resolve cloudnativelabs/kube-router-git:master to a digest
+    - name: Resolve the image to a digest
       id: resolve
+      env:
+        SHA: ${{ needs.ecr.outputs.sha }}
+        DIGEST: ${{ needs.push.outputs.digest || needs.ecr.outputs.digest }}
+        # The same as the push step's, since a reused image skips that job
+        ECR_REPOSITORY: "696277998595.dkr.ecr.us-east-2.amazonaws.com/kube-router-e2e"
       run: |
+        if [[ -n "${SHA}" ]]; then
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Got '${DIGEST}' rather than a digest" >&2; exit 1; }
+          echo "image=${ECR_REPOSITORY}@${DIGEST}" >> "${GITHUB_OUTPUT}"
+          echo "commit=${SHA}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
         repo=docker.io/cloudnativelabs/kube-router-git
         digest="$(docker buildx imagetools inspect "${repo}:master" --format '{{.Manifest.Digest}}')"
         [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Got '${digest}' rather than a digest" >&2; exit 1; }
