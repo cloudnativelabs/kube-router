@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/cloudnativelabs/kube-router/v2/build/dependency-updater/config"
@@ -58,6 +59,25 @@ constraints:
 				t.Errorf("GetConstraint(%q) = %q, want %q", tt.name, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestShippedLockFileCapsKopsAndKubernetes guards the caps on KOPS_VERSION and KUBERNETES_VERSION. A kops minor
+// bump needs the CI role's IAM rechecked, and kops only supports Kubernetes up to its own minor, so they move together
+// by hand
+func TestShippedLockFileCapsKopsAndKubernetes(t *testing.T) {
+	t.Parallel()
+	lf, err := config.Load(filepath.Join("..", "versions.lock.yaml"))
+	if err != nil {
+		t.Fatalf("loading the shipped lock file: %v", err)
+	}
+	for _, name := range []string{"kops", "kubernetes"} {
+		if got := lf.GetConstraint(name); !regexp.MustCompile(`^~1\.\d+$`).MatchString(got) {
+			t.Errorf(`GetConstraint(%q) = %q, want a minor version cap like "~1.36"`, name, got)
+		}
+	}
+	if kops, kubernetes := lf.GetConstraint("kops"), lf.GetConstraint("kubernetes"); kops != kubernetes {
+		t.Errorf("kops is capped at %q and Kubernetes at %q, want the same minor", kops, kubernetes)
 	}
 }
 

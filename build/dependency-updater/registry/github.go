@@ -50,24 +50,44 @@ func (c *GitHubClient) LatestRelease(repo, constraint string) (string, error) {
 		return "", fmt.Errorf("fetching releases for %s: %w", repo, err)
 	}
 
-	var releases []struct {
-		TagName    string `json:"tag_name"`
-		Prerelease bool   `json:"prerelease"`
-		Draft      bool   `json:"draft"`
-	}
+	var releases []Release
 	if err := json.Unmarshal(body, &releases); err != nil {
 		return "", fmt.Errorf("parsing releases for %s: %w", repo, err)
 	}
 
+	latest, err := PickLatestRelease(releases, constraint)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", repo, err)
+	}
+	return latest, nil
+}
+
+// Release is the part of a GitHub release that PickLatestRelease looks at.
+type Release struct {
+	TagName    string `json:"tag_name"`
+	Prerelease bool   `json:"prerelease"`
+	Draft      bool   `json:"draft"`
+}
+
+// PickLatestRelease returns the highest stable tag that satisfies constraint ("" matches anything). We compare versions
+// rather than take the first match, because GitHub lists releases by date and patches for older minors come out too.
+func PickLatestRelease(releases []Release, constraint string) (string, error) {
+	var latest string
 	for _, r := range releases {
 		if r.Prerelease || r.Draft {
 			continue
 		}
-		if constraint == "" || matchesConstraint(r.TagName, constraint) {
-			return r.TagName, nil
+		if constraint != "" && !matchesConstraint(r.TagName, constraint) {
+			continue
+		}
+		if latest == "" || semverGreater(r.TagName, latest) {
+			latest = r.TagName
 		}
 	}
-	return "", fmt.Errorf("no matching release found for %s with constraint %q", repo, constraint)
+	if latest == "" {
+		return "", fmt.Errorf("no matching release found with constraint %q", constraint)
+	}
+	return latest, nil
 }
 
 // LatestTag returns the latest tag for a GitHub repo matching the given major

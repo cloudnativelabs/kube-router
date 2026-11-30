@@ -1,6 +1,7 @@
 package updater_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,7 +128,7 @@ jobs:
 
 	// With all categories disabled, nothing should change regardless of anchor syntax.
 	cats := updater.Categories{Docker: false, Go: false}
-	results, warnings, err := updater.UpdateCIEnv([]string{path}, lf, nil, nil, "", cats, true, false)
+	results, warnings, err := updater.UpdateCIEnv([]string{path}, lf, nil, nil, nil, "", cats, true, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -165,7 +166,7 @@ jobs: {}
 	lf := &config.LockFile{}
 	cats := updater.Categories{Docker: false, Go: false}
 
-	_, _, err := updater.UpdateCIEnv([]string{path}, lf, nil, nil, "", cats, false /* dryRun */, false)
+	_, _, err := updater.UpdateCIEnv([]string{path}, lf, nil, nil, nil, "", cats, false /* dryRun */, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -209,7 +210,7 @@ jobs: {}
 	}
 
 	cats := updater.Categories{Docker: false, Go: true}
-	_, warnings, err := updater.UpdateCIEnv([]string{path}, &config.LockFile{}, nil, nil, "1.27.3", cats, false, false)
+	_, warnings, err := updater.UpdateCIEnv([]string{path}, &config.LockFile{}, nil, nil, nil, "1.27.3", cats, false, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -223,5 +224,98 @@ jobs: {}
 	}
 	if string(got) != want {
 		t.Errorf("only GO_VERSION should change;\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// fakeReleases answers by repo and constraint, so that a lookup with the wrong constraint misses
+type fakeReleases map[string]string
+
+func (f fakeReleases) LatestRelease(repo, constraint string) (string, error) {
+	if v, ok := f[repo+" "+constraint]; ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("no release of %s for constraint %q", repo, constraint)
+}
+
+// TestUpdateCIEnv_ToolVersions covers the kops and Kubernetes pins in ci-e2e-cloud.yml, which hack/e2e-cloud.sh reads
+// as its defaults
+func TestUpdateCIEnv_ToolVersions(t *testing.T) {
+	t.Parallel()
+
+	// The job-level env is how dispatch inputs override the pins, so it has to be left alone
+	const quoted = `name: e2e-cloud
+env:
+  KOPS_VERSION: "v1.36.2"
+  KUBERNETES_VERSION: &k8s_version "v1.36.6"  # capped in versions.lock.yaml
+  KIND_VERSION: "v0.32.0"
+  OTHER_VERSION: "1.2.3"
+  GO_VERSION: "~1.25.7"
+jobs:
+  e2e:
+    env:
+      KOPS_VERSION: ${{ inputs.kops_version }}
+`
+	const quotedWant = `name: e2e-cloud
+env:
+  KOPS_VERSION: "v1.37.0"
+  KUBERNETES_VERSION: &k8s_version "v1.36.7"  # capped in versions.lock.yaml
+  KIND_VERSION: "v0.32.0"
+  OTHER_VERSION: "1.2.3"
+  GO_VERSION: "~1.27.3"
+jobs:
+  e2e:
+    env:
+      KOPS_VERSION: ${{ inputs.kops_version }}
+`
+	tests := []struct {
+		name    string
+		content string
+		want    string
+		dryRun  bool
+	}{
+		{name: "quoted, with a v, an anchor, and a comment", content: quoted, want: quotedWant},
+		{
+			name:    "bare, with and without a v",
+			content: "env:\n  KOPS_VERSION: 1.36.2\n  KUBERNETES_VERSION: v1.36.6\n",
+			want:    "env:\n  KOPS_VERSION: 1.37.0\n  KUBERNETES_VERSION: v1.36.7\n",
+		},
+		{name: "dry run reports without writing", content: quoted, want: quoted, dryRun: true},
+	}
+
+	releases := fakeReleases{
+		"kubernetes/kops ":            "v1.37.0",
+		"kubernetes/kubernetes ~1.36": "v1.36.7",
+	}
+	lf := &config.LockFile{Constraints: map[string]config.Constraint{"kubernetes": {Constraint: "~1.36"}}}
+	cats := updater.Categories{Tools: true, Go: true}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "ci-e2e-cloud.yml")
+			if err := os.WriteFile(path, []byte(tt.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			results, warnings, err := updater.UpdateCIEnv([]string{path}, lf, nil, nil, releases, "1.27.3", cats,
+				tt.dryRun, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(warnings) != 0 {
+				t.Errorf("unexpected warnings: %v", warnings)
+			}
+			if len(results) != 1 || !strings.Contains(results[0].Unified, "1.37.0") {
+				t.Errorf("expected one change mentioning 1.37.0, got %+v", results)
+			}
+
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
 	}
 }
