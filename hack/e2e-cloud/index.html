@@ -15,6 +15,7 @@
   .pass { background: #2e7d32; }
   .fail { background: #c62828; }
   .infra-failure { background: #8d6e00; }
+  .narrowed { margin-left: 0.3em; padding: 0 0.3em; border: 1px dashed #666; border-radius: 3px; font-size: 0.85em; }
   .muted { color: #666; }
 </style>
 </head>
@@ -23,7 +24,8 @@
 <p>The upstream Kubernetes [sig-network] e2e suite against kube-router on kops clusters, newest run first, for each
 NetworkPolicy backend. A run fails when the kube-router image under test doesn't deploy, or a spec fails that isn't
 on kube-router's expected failures list, and an infra-failure says nothing about kube-router either way (the cluster
-didn't come up, a worker went away during the suite, or the suite didn't finish).</p>
+didn't come up, a worker went away during the suite, or the suite didn't finish). A narrowed run used its own focus or
+skips instead of the defaults, so its status only covers the specs it ran.</p>
 <p id="message" class="muted">Loading index.json...</p>
 <div id="backends"></div>
 <script>
@@ -56,7 +58,9 @@ function row(run) {
   const status = ["pass", "fail", "infra-failure"].includes(run.status) ? run.status : "";
   const base = "runs/" + encodeURIComponent(run.dir) + "/";
   tr.append(el("td", run.finished));
-  tr.appendChild(el("td")).append(el("span", run.status, "status " + status));
+  const statusCell = tr.appendChild(el("td"));
+  statusCell.append(el("span", run.status, "status " + status));
+  if (run.narrowed) statusCell.append(el("span", "narrowed", "narrowed"));
   tr.append(el("td", run.passed + " passed, " + run.failed + " failed (" + run.expected_failures + " expected), " +
     run.skipped + " skipped"));
   tr.append(el("td", run.suite_seconds == null ? "-" : Math.round(run.suite_seconds / 60) + "m"));
@@ -73,6 +77,9 @@ function row(run) {
   if (run.suite_seconds != null) links.append(" ", link("JUnit", base + "junit/junit_01.xml"));
   const details = tr.appendChild(el("td"));
   if (run.reason) details.append(el("div", run.reason));
+  if (run.focus) details.append(el("div", "Focus: " + run.focus));
+  if (run.skip) details.append(el("div", "Skips instead of skips.txt: " + run.skip));
+  if (run.skip_extra) details.append(el("div", "Extra skips: " + run.skip_extra));
   if (run.unlisted_failures.length) details.append(list("Failures not on the expected list", run.unlisted_failures));
   if (run.unexpected_passes.length) {
     details.append(list("Expected failures that passed, which can come off the list", run.unexpected_passes));
