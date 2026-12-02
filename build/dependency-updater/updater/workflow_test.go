@@ -2,6 +2,7 @@ package updater_test
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,6 +238,21 @@ func (f fakeReleases) LatestRelease(repo, constraint string) (string, error) {
 	return "", fmt.Errorf("no release of %s for constraint %q", repo, constraint)
 }
 
+// The pin lookups share the map with keys that say what they're for, so a missing entry is a failed lookup
+func (f fakeReleases) ResolveTagToSHA(repo, tag string) (string, error) {
+	if v, ok := f["commit "+repo+" "+tag]; ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("no commit for %s %s", repo, tag)
+}
+
+func (f fakeReleases) ReleaseAssetSHA256(repo, tag, asset string) (string, error) {
+	if v, ok := f["sha256 "+repo+" "+tag+" "+asset]; ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("no sha256 for %s in %s %s", asset, repo, tag)
+}
+
 // TestUpdateCIEnv_ToolVersions covers the kops and Kubernetes pins in ci-e2e-cloud.yml, which hack/e2e-cloud.sh reads
 // as its defaults
 func TestUpdateCIEnv_ToolVersions(t *testing.T) {
@@ -307,6 +323,104 @@ jobs:
 			}
 			if len(results) != 1 || !strings.Contains(results[0].Unified, "1.37.0") {
 				t.Errorf("expected one change mentioning 1.37.0, got %+v", results)
+			}
+
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestUpdateCIEnv_KopsPins covers the kops download's sha256 and the commit its tag points at, which sit next to
+// KOPS_VERSION and have to move with it or not at all. The values are kops's real v1.36.2 and v1.36.3.
+func TestUpdateCIEnv_KopsPins(t *testing.T) {
+	t.Parallel()
+
+	const (
+		oldSHA256 = "0a497df3665569f07c76c31a245ab2cc69e1d327faf7805b83358fde5a4b8da1"
+		oldCommit = "f336152672adaa587e543387d01f8c5da04ebbe9"
+		newSHA256 = "4fda93d1ef92ab525af6acc591e8de6ce9801b14e636772971175f131ecf93d5"
+		newCommit = "7777de0a2ddbd93f0769d8e6a6cb4113e3eb9622"
+	)
+	env := func(kops, sha256, commit, kubernetes string) string {
+		return fmt.Sprintf("env:\n  KOPS_VERSION: %q\n  KOPS_LINUX_AMD64_SHA256: %q\n  KOPS_COMMIT: %q\n"+
+			"  KUBERNETES_VERSION: %q\n", kops, sha256, commit, kubernetes)
+	}
+	before := env("v1.36.2", oldSHA256, oldCommit, "v1.36.7")
+	// Kubernetes has no pins, so it moves whatever happens to kops
+	kopsStays := env("v1.36.2", oldSHA256, oldCommit, "v1.36.8")
+
+	newPatch := fakeReleases{
+		"kubernetes/kops ~1.36":                           "v1.36.3",
+		"kubernetes/kubernetes ~1.36":                     "v1.36.8",
+		"sha256 kubernetes/kops v1.36.3 kops-linux-amd64": newSHA256,
+		"commit kubernetes/kops v1.36.3":                  newCommit,
+	}
+	without := func(key string) fakeReleases {
+		f := maps.Clone(newPatch)
+		delete(f, key)
+		return f
+	}
+	// Different answers for the tag we're already on would mean it was re-released, which mustn't quietly move a pin
+	retagged := fakeReleases{
+		"kubernetes/kops ~1.36":                           "v1.36.2",
+		"kubernetes/kubernetes ~1.36":                     "v1.36.8",
+		"sha256 kubernetes/kops v1.36.2 kops-linux-amd64": newSHA256,
+		"commit kubernetes/kops v1.36.2":                  newCommit,
+	}
+
+	tests := []struct {
+		name        string
+		releases    fakeReleases
+		want        string
+		wantWarning bool
+	}{
+		{
+			name:     "a new patch moves the version and both pins",
+			releases: newPatch,
+			want:     env("v1.36.3", newSHA256, newCommit, "v1.36.8"),
+		},
+		{
+			name:        "a failed sha256 lookup leaves all three alone",
+			releases:    without("sha256 kubernetes/kops v1.36.3 kops-linux-amd64"),
+			want:        kopsStays,
+			wantWarning: true,
+		},
+		{
+			name:        "a failed commit lookup leaves all three alone",
+			releases:    without("commit kubernetes/kops v1.36.3"),
+			want:        kopsStays,
+			wantWarning: true,
+		},
+		{name: "no new version leaves the pins alone", releases: retagged, want: kopsStays},
+	}
+
+	lf := &config.LockFile{Constraints: map[string]config.Constraint{
+		"kops":       {Constraint: "~1.36"},
+		"kubernetes": {Constraint: "~1.36"},
+	}}
+	cats := updater.Categories{Tools: true}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "ci-e2e-cloud.yml")
+			if err := os.WriteFile(path, []byte(before), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			_, warnings, err := updater.UpdateCIEnv([]string{path}, lf, nil, nil, tt.releases, "", cats, false, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			warned := strings.Contains(strings.Join(warnings, "\n"), "KOPS_VERSION")
+			if tt.wantWarning && !warned || !tt.wantWarning && len(warnings) != 0 {
+				t.Errorf("warnings = %q, want a KOPS_VERSION warning: %v", warnings, tt.wantWarning)
 			}
 
 			got, err := os.ReadFile(path)

@@ -66,6 +66,13 @@
 #   AWS_PROFILE           profile               The AWS credentials kops and kubetest2 use (default: unset)
 #   AWS_REGION            region                (default: us-east-2)
 #   KOPS_VERSION          vX.Y.Z                (default: the pin in .github/workflows/ci-e2e-cloud.yml)
+#   KOPS_LINUX_AMD64_SHA256 sha256              What install-tools checks the linux/amd64 kops download against,
+#                                               rather than the release's own .sha256 next to it (default: the pin
+#                                               in .github/workflows/ci-e2e-cloud.yml)
+#   KOPS_COMMIT           sha                   The commit KOPS_VERSION's tag has to point at before install-tools
+#                                               builds anything from it (default: the pin in
+#                                               .github/workflows/ci-e2e-cloud.yml). Both pins only count when
+#                                               KOPS_VERSION is the workflow's, since that's the release they describe
 #   KUBERNETES_VERSION    vX.Y.Z                What the cluster runs, no newer than KOPS_VERSION's minor version
 #                                               (default: the pin in .github/workflows/ci-e2e-cloud.yml)
 #   KOPS_STATE_STORE      s3://bucket           (default: s3://kube-router-kops-state-696277998595, the CI
@@ -138,7 +145,15 @@ RUN_ID_GIVEN="${RUN_ID:-${GITHUB_RUN_ID:-}}"
 RUN_ID="${RUN_ID_GIVEN:-local}"
 E2E_QUIET="${E2E_QUIET:-${GITHUB_ACTIONS:-false}}"
 E2E_ADMIN_ACCESS="${E2E_ADMIN_ACCESS:-}"
-KOPS_VERSION="${KOPS_VERSION:-$(ci_env_default KOPS_VERSION)}"
+KOPS_PINNED_VERSION="$(ci_env_default KOPS_VERSION)"
+KOPS_VERSION="${KOPS_VERSION:-${KOPS_PINNED_VERSION}}"
+# The pins only describe the workflow's own KOPS_VERSION, so any other one goes unpinned
+if [[ "${KOPS_VERSION}" == "${KOPS_PINNED_VERSION}" ]]; then
+    KOPS_LINUX_AMD64_SHA256="${KOPS_LINUX_AMD64_SHA256:-$(ci_env_default KOPS_LINUX_AMD64_SHA256)}"
+    KOPS_COMMIT="${KOPS_COMMIT:-$(ci_env_default KOPS_COMMIT)}"
+else
+    KOPS_LINUX_AMD64_SHA256="" KOPS_COMMIT=""
+fi
 # up checks that it's no newer than kops's own minor version, since the kubetest2 deployer turns off kops's own check
 KUBERNETES_VERSION="${KUBERNETES_VERSION:-$(ci_env_default KUBERNETES_VERSION)}"
 : "${KOPS_VERSION:?is unset and not declared in ${CI_WORKFLOW}}"
@@ -170,7 +185,17 @@ E2E_PROCS="${E2E_PROCS:-25}"
 
 E2E_WORK_DIR="${E2E_WORK_DIR:-${REPO_ROOT}/_output/e2e-cloud/${RUN_ID}-${BACKEND}}"
 [[ "${E2E_WORK_DIR}" == /* ]] || E2E_WORK_DIR="${PWD}/${E2E_WORK_DIR}"
-TOOLS_DIR="${E2E_WORK_DIR}/tools/kops-${KOPS_VERSION}"
+KOPS_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+case "$(uname -m)" in
+    x86_64 | amd64) KOPS_ARCH=amd64 ;;
+    aarch64 | arm64) KOPS_ARCH=arm64 ;;
+    # install-tools refuses it, and nothing else downloads kops
+    *) KOPS_ARCH="$(uname -m)" ;;
+esac
+# A dir per platform and pin set, since install-tools only checks a download when it installs it, and only pins
+# linux/amd64's, so that tools checked one way never get reused where they'd be checked another
+TOOLS_DIR="${E2E_WORK_DIR}/tools/kops-${KOPS_VERSION}-${KOPS_OS}-${KOPS_ARCH}"
+TOOLS_DIR+="${KOPS_COMMIT:+-${KOPS_COMMIT}-${KOPS_LINUX_AMD64_SHA256}}"
 LOG_DIR="${E2E_WORK_DIR}/logs"
 # We always set KUBECONFIG, so that nothing we run falls back to ~/.kube/config
 export KUBECONFIG="${KUBECONFIG:-${E2E_WORK_DIR}/kubeconfig}"
@@ -394,25 +419,30 @@ record_workers() {
 # kops provider
 # ---------------------------------------------------------------------------
 
-# kops_install_binary downloads the kops release into TOOLS_DIR if it isn't there yet, checking it against the
-# release's checksum
+# kops_install_binary downloads the kops release into TOOLS_DIR if it isn't there yet, checking it against
+# KOPS_LINUX_AMD64_SHA256 on linux/amd64, and against the release's own checksum anywhere else
 kops_install_binary() {
     local kops="${TOOLS_DIR}/kops"
     if [[ ! -x "${kops}" ]]; then
-        local os arch
-        os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-        case "$(uname -m)" in
-            x86_64 | amd64) arch=amd64 ;;
-            aarch64 | arm64) arch=arm64 ;;
-            *) die "No kops release for architecture $(uname -m)" ;;
-        esac
-        local url="https://github.com/kubernetes/kops/releases/download/${KOPS_VERSION}/kops-${os}-${arch}"
+        [[ "${KOPS_ARCH}" == amd64 || "${KOPS_ARCH}" == arm64 ]] || die "No kops release for architecture ${KOPS_ARCH}"
+        local url="https://github.com/kubernetes/kops/releases/download/${KOPS_VERSION}/kops-${KOPS_OS}-${KOPS_ARCH}"
         log "Installing kops ${KOPS_VERSION} into ${TOOLS_DIR#"${REPO_ROOT}/"}"
         mkdir -p "${TOOLS_DIR}"
         # -f so that a bad version fails here, rather than saving the 404 page as the binary
         curl -fsSL --retry 3 -o "${kops}.download" "${url}"
-        local want got
-        want="$(curl -fsSL --retry 3 "${url}.sha256" | awk '{print $1}')"
+        local want got want_from=KOPS_LINUX_AMD64_SHA256
+        if [[ "${KOPS_OS}/${KOPS_ARCH}" == linux/amd64 && -n "${KOPS_LINUX_AMD64_SHA256}" ]]; then
+            want="${KOPS_LINUX_AMD64_SHA256}"
+        else
+            # This one comes from the same place as the download, so it only catches a corrupt one
+            want_from="${url}.sha256"
+            # An unpinned version has already said so
+            if [[ -n "${KOPS_LINUX_AMD64_SHA256}" ]]; then
+                log "Only the linux/amd64 kops download is pinned, so we check ${KOPS_OS}/${KOPS_ARCH}'s against" \
+                    "${want_from}"
+            fi
+            want="$(curl -fsSL --retry 3 "${want_from}" | awk '{print $1}')"
+        fi
         # Some macOS releases ship shasum but not sha256sum
         if command -v sha256sum > /dev/null 2>&1; then
             got="$(sha256sum "${kops}.download" | awk '{print $1}')"
@@ -420,7 +450,7 @@ kops_install_binary() {
             got="$(shasum -a 256 "${kops}.download" | awk '{print $1}')"
         fi
         if [[ "${want}" != "${got}" ]]; then
-            die "Checksum mismatch for ${url}: want '${want}', got '${got}'"
+            die "Checksum mismatch for ${url}: ${want_from} has '${want}', but the download's is '${got}'"
         fi
         chmod +x "${kops}.download"
         mv "${kops}.download" "${kops}"
@@ -456,6 +486,12 @@ kops_build_kubetest2() {
         # We fetch just the tag rather than clone --branch, which warns that an annotated tag isn't a commit
         git init -q "${src}"
         git -C "${src}" fetch -q --depth 1 https://github.com/kubernetes/kops.git "refs/tags/${KOPS_VERSION}"
+        # kops's tags are annotated, so we compare the commit the tag points at rather than the tag object
+        local commit
+        commit="$(git -C "${src}" rev-parse 'FETCH_HEAD^{commit}')"
+        if [[ -n "${KOPS_COMMIT}" && "${commit}" != "${KOPS_COMMIT}" ]]; then
+            die "kops's ${KOPS_VERSION} tag points at ${commit}, but KOPS_COMMIT pins ${KOPS_COMMIT}"
+        fi
         git -C "${src}" checkout -q FETCH_HEAD
         # GOWORK=off, since a go.work in kube-router's checkout would otherwise claim the kops checkout inside it.
         # We share the user's GOCACHE and GOMODCACHE, which are safe to use concurrently and which CI's setup-go
@@ -472,6 +508,10 @@ kops_build_kubetest2() {
 }
 
 provider_kops_install_tools() {
+    if [[ "${KOPS_VERSION}" != "${KOPS_PINNED_VERSION}" ]]; then
+        log "kops ${KOPS_VERSION} isn't the pinned ${KOPS_PINNED_VERSION}, so this run isn't pinned: we check its" \
+            "download against the release's own .sha256, and not which commit its tag points at"
+    fi
     kops_install_binary
     kops_build_kubetest2
     log "Using kops ${KOPS_VERSION}, and kubetest2 with its kops deployer and tester built from the same tag, in" \

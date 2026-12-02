@@ -175,6 +175,32 @@ func (c *GitHubClient) ResolveHeadSHA(repo, branch string) (string, error) {
 	return commit.SHA, nil
 }
 
+var sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ReleaseAssetSHA256 returns the sha256 a release publishes for one of its assets, as <asset>.sha256 next to it. That
+// comes from github.com's download URL rather than the API, so it doesn't count against the rate limit.
+func (c *GitHubClient) ReleaseAssetSHA256(repo, tag, asset string) (string, error) {
+	url := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s.sha256", repo, tag, asset)
+	resp, err := c.httpClient.Get(url)
+	if err != nil {
+		return "", fmt.Errorf("fetching %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", url, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%s returned %d", url, resp.StatusCode)
+	}
+	// Some releases name the file after the sum, the way sha256sum prints it
+	sum, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(string(body))), " ")
+	if !sha256Re.MatchString(sum) {
+		return "", fmt.Errorf("%s doesn't start with a sha256", url)
+	}
+	return sum, nil
+}
+
 // dereferenceTag follows an annotated tag object to its underlying commit SHA.
 func (c *GitHubClient) dereferenceTag(repo, tagObjectSHA string) (string, error) {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/git/tags/%s", repo, tagObjectSHA)
