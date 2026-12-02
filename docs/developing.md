@@ -326,7 +326,9 @@ one to the latest patch within its constraint (`kops` and `kubernetes`) in
 [versions.lock.yaml](/build/dependency-updater/versions.lock.yaml), and the two constraints move together, since kops
 only supports Kubernetes up to its own minor version. So a new kops minor version is a deliberate change: move both
 constraints, do a dispatch run, and recheck the CI role's IAM permissions and the permissions boundary on kops's roles,
-which are both sized for what the current kops version does.
+which are both sized for what the current kops version does. `make update-deps` also moves `KOPS_LINUX_AMD64_SHA256`
+and `KOPS_COMMIT` with `KOPS_VERSION`, which pin the kops binary CI downloads and the commit kubetest2 gets built from,
+and `install-tools` checks both (the binary on linux/amd64) whenever `KOPS_VERSION` is the pinned one.
 
 [e2e-cloud-site]: https://d17ytqjn3lbc16.cloudfront.net
 

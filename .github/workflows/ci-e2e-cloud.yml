@@ -46,10 +46,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # hack/e2e-cloud.sh reads these two as its defaults, so local runs use the same versions as CI. The CI role's IAM
+  # hack/e2e-cloud.sh reads these as its defaults, so local runs use the same versions as CI. The CI role's IAM
   # permissions and the boundary on kops's roles fit what this kops version does, so recheck them on a kops minor bump,
   # and keep Kubernetes at or below kops's own minor version.
   KOPS_VERSION: "v1.36.2"
+  # What install-tools checks the kops-linux-amd64 download and the commit KOPS_VERSION's tag points at against, and
+  # update-deps moves them with it. A dispatch with some other kops_version runs without them.
+  KOPS_LINUX_AMD64_SHA256: "0a497df3665569f07c76c31a245ab2cc69e1d327faf7805b83358fde5a4b8da1"
+  KOPS_COMMIT: "f336152672adaa587e543387d01f8c5da04ebbe9"
   KUBERNETES_VERSION: "v1.36.7"
   GO_VERSION: "~1.27.3"
   # Keep these in sync with ci.yml; update-deps will pin the SHAs.

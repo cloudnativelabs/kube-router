@@ -44,9 +44,60 @@ var ciEnvToolRepo = map[string]string{
 	"KUBERNETES_VERSION": "kubernetes/kubernetes",
 }
 
-// ReleaseFinder looks up the latest release of a GitHub repo (owner/repo) within a constraint.
+// The kops download's sha256 and the commit its tag points at sit next to KOPS_VERSION, and move with it or not at all,
+// so that the three never describe different releases
+const (
+	kopsVersionKey = "KOPS_VERSION"
+	kopsSHA256Key  = "KOPS_LINUX_AMD64_SHA256"
+	kopsCommitKey  = "KOPS_COMMIT"
+	kopsAsset      = "kops-linux-amd64"
+)
+
+// ReleaseFinder looks up a GitHub repo's (owner/repo) latest release within a constraint, the commit a tag points at,
+// and the sha256 a release publishes for one of its assets.
 type ReleaseFinder interface {
 	LatestRelease(repo, constraint string) (string, error)
+	ResolveTagToSHA(repo, tag string) (string, error)
+	ReleaseAssetSHA256(repo, tag, asset string) (string, error)
+}
+
+// envLine is where a KEY: value line is and its envLineRe submatches, so that its value can change and nothing else
+type envLine struct {
+	index int
+	parts []string
+}
+
+func (l envLine) set(lines []string, value string) {
+	lines[l.index] = l.parts[1] + l.parts[2] + value + l.parts[4] + l.parts[5]
+}
+
+// kopsBump is a new KOPS_VERSION held until the end of the env block, when we know whether its pins are there
+type kopsBump struct {
+	line            envLine
+	tag, old, value string
+}
+
+// apply writes the new KOPS_VERSION, and its release's pins when the block has them. A pin that doesn't resolve leaves
+// all three as they were.
+func (b kopsBump) apply(lines []string, pins map[string]envLine, gh ReleaseFinder) error {
+	if len(pins) > 0 {
+		repo := ciEnvToolRepo[kopsVersionKey]
+		sum, err := gh.ReleaseAssetSHA256(repo, b.tag, kopsAsset)
+		if err != nil {
+			return fmt.Errorf("resolving its %s sha256: %w", kopsAsset, err)
+		}
+		commit, err := gh.ResolveTagToSHA(repo, b.tag)
+		if err != nil {
+			return fmt.Errorf("resolving its commit: %w", err)
+		}
+		for key, value := range map[string]string{kopsSHA256Key: sum, kopsCommitKey: commit} {
+			if pin, ok := pins[key]; ok {
+				pin.set(lines, value)
+			}
+		}
+	}
+	b.line.set(lines, b.value)
+	return nil
 }
 
 // UpdateCIEnv processes all YAML files in paths and updates Docker image values,
@@ -103,6 +154,8 @@ func updateCIEnvFile(
 	content := string(original)
 	lines := strings.Split(content, "\n")
 	var warnings []string
+	var bump *kopsBump
+	kopsPins := map[string]envLine{}
 
 	// Only process files that have a top-level "env:" block.
 	inEnvBlock := false
@@ -132,6 +185,10 @@ func updateCIEnvFile(
 		value := strings.TrimSpace(m[3])
 		closeQuote := m[4]
 		trailingComment := m[5]
+		if key == kopsSHA256Key || key == kopsCommitKey {
+			kopsPins[key] = envLine{index: i, parts: m}
+			continue
+		}
 
 		// Determine what this value is.
 		if categories.Docker && looksLikeImage(value) {
@@ -206,10 +263,21 @@ func updateCIEnvFile(
 				continue
 			}
 			updated := matchVPrefix(value, latest)
+			if key == kopsVersionKey && updated != value {
+				bump = &kopsBump{line: envLine{index: i, parts: m}, tag: latest, old: value, value: updated}
+				continue
+			}
 			if verbose && updated != value {
 				fmt.Printf("  %s (env): %s -> %s\n", path, value, updated)
 			}
 			lines[i] = preamble + openQuote + updated + closeQuote + trailingComment
+		}
+	}
+	if bump != nil {
+		if err := bump.apply(lines, kopsPins, gh); err != nil {
+			warnings = append(warnings, fmt.Sprintf("skipping %s %s in %s: %v", kopsVersionKey, bump.tag, path, err))
+		} else if verbose {
+			fmt.Printf("  %s (env): %s -> %s\n", path, bump.old, bump.value)
 		}
 	}
 
