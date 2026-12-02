@@ -327,6 +327,9 @@ jobs:
           "### \(.backend): \(.status)",
           (if .status == "infra-failure" then "Something outside kube-router went wrong, so this run says nothing" +
             " about it either way: \(.reason)" elif .reason then "Why: \(.reason)" else empty end),
+          (if .narrowed then "", "**Narrowed**, so not a full run: " + ([(.focus // empty | "focus `\(.)`"),
+            (.skip // empty | "skips `\(.)` instead of skips.txt"), (.skip_extra // empty | "extra skips `\(.)`")]
+            | join(", ")) else empty end),
           "",
           "Specs: \(.passed) passed, \(.failed) failed (\(.expected_failures | length) expected), \(.skipped) skipped",
           (if .unlisted_failures == [] then empty else "", "Failed and not on the expected failures list:",

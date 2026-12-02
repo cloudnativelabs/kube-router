@@ -17,11 +17,12 @@
 #                    doesn't add the flag twice.
 #   test             Run the upstream [sig-network] e2e suite with kubetest2, using the test package for the Kubernetes
 #                    version the cluster reports, and write its JUnit to <work dir>/artifacts/junit_01.xml. It records
-#                    the worker nodes before and after the suite, its version, and its exit code in <work dir>/test, so
-#                    that collect can tell a reclaimed spot worker from a real failure. It succeeds whenever the suite
-#                    runs to the end and writes its JUnit, even if specs fail, since collect decides what fails the
-#                    run. Every PROVIDER shares it, since it only needs the kubeconfig, apart from how it launches the
-#                    suite (kops has a kubetest2 tester of its own).
+#                    the worker nodes before and after the suite, its version, its exit code, and any focus or skips
+#                    that narrowed it in <work dir>/test, so that collect can tell a reclaimed spot worker from a real
+#                    failure, and a narrowed run from a full one. It succeeds whenever the suite runs to the end and
+#                    writes its JUnit, even if specs fail, since collect decides what fails the run. Every PROVIDER
+#                    shares it, since it only needs the kubeconfig, apart from how it launches the suite (kops has a
+#                    kubetest2 tester of its own).
 #   collect          Write <work dir>/results with nothing in it but junit/junit_01.xml and a summary.json describing
 #                    the run, so that it can be published as is, and print the summary. Checked in this order, the
 #                    status is infra-failure when up failed or deploy never finished, fail when deploy failed before
@@ -158,8 +159,8 @@ export KOPS_DISCOVERY_STORE=""
 KUBE_ROUTER_IMAGE="${KUBE_ROUTER_IMAGE:-cloudnativelabs/kube-router-git:master}"
 KUBE_ROUTER_COMMIT="${KUBE_ROUTER_COMMIT:-}"
 NFTABLES_FLAG="--use-nftables-for-netpol=true"
-# kube-router-infra's docs/integration-pipeline.md covers the focus and skips too, so update it when they change
-E2E_FOCUS="${E2E_FOCUS:-\[sig-network\]}"
+DEFAULT_FOCUS='\[sig-network\]'
+E2E_FOCUS="${E2E_FOCUS:-${DEFAULT_FOCUS}}"
 E2E_SKIP="${E2E_SKIP:-}"
 # Only test reads it, so that the other subcommands don't depend on it
 SKIPS_FILE="${REPO_ROOT}/hack/e2e-cloud/skips.txt"
@@ -685,7 +686,7 @@ cmd_install_tools() {
 # paired with a later phase's results from an earlier attempt
 forget_from() {
     local files=("${ARTIFACTS}/junit_01.xml"
-        "${TEST_DIR}"/{workers-before.json,workers-after.json,package-version,exit-code})
+        "${TEST_DIR}"/{workers-before.json,workers-after.json,package-version,exit-code,narrowed.json})
     [[ "$1" == test ]] || files+=("${E2E_WORK_DIR}/deploy.exit-code" "${IMAGE_FILE}")
     [[ "$1" != up ]] || files+=("${E2E_WORK_DIR}/up.ok")
     rm -f "${files[@]}"
@@ -753,6 +754,11 @@ cmd_test() {
         die "Couldn't read the Kubernetes version ${CLUSTER_NAME} runs, see kubectl's error above"
     mkdir -p "${TEST_DIR}"
     echo "${version}" > "${TEST_DIR}/package-version"
+    # What narrowed the suite, each null when it's the default, since collect may not run with the same environment
+    jq -n --arg focus "${E2E_FOCUS}" --arg default "${DEFAULT_FOCUS}" --arg skip "${E2E_SKIP}" \
+        --arg extra "${E2E_SKIP_EXTRA}" 'def text: if . == "" then null else . end;
+        {focus: (if $focus == $default then null else $focus end), skip: ($skip | text), skip_extra: ($extra | text)}' \
+        > "${TEST_DIR}/narrowed.json"
     record_workers before || die "Couldn't list the worker nodes on ${CLUSTER_NAME}, see kubectl's error above"
     local rc=0
     log "Running the specs matching '${E2E_FOCUS}' from the ${version} test package, ${E2E_PROCS} at a time," \
@@ -779,7 +785,8 @@ cmd_test() {
 # cmd_collect writes RESULTS_DIR from what the earlier phases left in the work dir, without the cluster or AWS. The
 # fields of summary.json are the object at the end of the jq below: finished is when collect ran, suite_seconds is how
 # long the suite took, and the counts and spec lists cover distinct [It] specs, where a spec with any failed report
-# counts as failed.
+# counts as failed. narrowed says test ran with its own E2E_FOCUS, E2E_SKIP (in place of skips.txt), or E2E_SKIP_EXTRA,
+# kept in focus, skip, and skip_extra (null when it's the default), so that a narrowed pass isn't taken for a full one.
 cmd_collect() {
     require_run_id
     local report="${ARTIFACTS}/junit_01.xml" junit=false up=false commit="${KUBE_ROUTER_COMMIT}" summary
@@ -805,6 +812,7 @@ cmd_collect() {
             --argjson image "$(cat "${IMAGE_FILE}" 2> /dev/null || echo null)" \
             --argjson before "$(cat "${TEST_DIR}/workers-before.json" 2> /dev/null || echo null)" \
             --argjson after "$(cat "${TEST_DIR}/workers-after.json" 2> /dev/null || echo null)" \
+            --argjson narrowing "$(cat "${TEST_DIR}/narrowed.json" 2> /dev/null || echo null)" \
             --rawfile list "${EXPECTED_FAILURES_FILE}" '
         def unxml: gsub("&#34;"; "\"") | gsub("&#39;"; "'\''") | gsub("&lt;"; "<") | gsub("&gt;"; ">")
             | gsub("&amp;"; "&");
@@ -842,6 +850,8 @@ cmd_collect() {
             elif $unlisted != [] then ["fail", "specs failed that are not on the expected failures list"]
             else ["pass", ""] end) as [$status, $reason]
         | {run_id: $run_id, backend: $backend, cluster: $cluster, status: $status, reason: ($reason | text),
+            narrowed: ([$narrowing.focus, $narrowing.skip, $narrowing.skip_extra] | any(. != null)),
+            focus: $narrowing.focus, skip: $narrowing.skip, skip_extra: $narrowing.skip_extra,
             commit: ($commit | text), image: ($image.image // "" | sub("^[0-9]{12}\\.dkr\\.ecr\\.[^/]+/"; "") | text),
             digest: $image.digest, kops_version: $kops,
             kubernetes_version: (($package | text) // $kubernetes), test_package_version: ($package | text),
@@ -861,6 +871,9 @@ cmd_collect() {
 # it's safe for a public job log even in quiet mode
 print_summary() {
     jq -r '"=== [e2e-cloud] \(.cluster): \(.status)\(if .reason then " (\(.reason))" else "" end) ===",
+        if .narrowed then "Narrowed, so not a full run: " + ([(.focus // empty | "focus \(.)"),
+            (.skip // empty | "skips \(.) instead of skips.txt"), (.skip_extra // empty | "extra skips \(.)")]
+            | join(", ")) else empty end,
         "Specs: \(.passed) passed, \(.failed) failed (\(.expected_failures | length) expected), \(.skipped) skipped",
         if .unlisted_failures == [] then empty else "Failed and not on the expected failures list:",
             "  \(.unlisted_failures[])" end,
@@ -910,7 +923,8 @@ publish_index() {
     # shellcheck disable=SC2016 # $dir is jq's, not the shell's
     local record='select(length == 1) | .[0]
         | select((.status | IN("pass", "fail", "infra-failure")) and (.finished | type) == "string")
-        | {dir: $dir, backend, status, reason, commit, digest, finished, suite_seconds, passed, failed, skipped,
+        | {dir: $dir, backend, status, reason, narrowed: (.narrowed // false), focus, skip, skip_extra, commit, digest,
+            finished, suite_seconds, passed, failed, skipped,
             unlisted_failures: (.unlisted_failures // []), expected_failures: (.expected_failures // [] | length),
             unexpected_passes: (.unexpected_passes // [])}'
     rm -rf "${scratch}"
