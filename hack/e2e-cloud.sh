@@ -564,9 +564,10 @@ kops_kubetest2() {
         --zones="${KOPS_ZONES}"
         --control-plane-size=m7i.4xlarge
         # Two per zone, since kops's tester passes the last worker group's size as -num-nodes and some specs need two,
-        # and 4 vCPU each, so that both backends still fit in the CI account's 64 vCPU spot quota
+        # and 4 vCPU each, so that both backends still fit in the CI account's 64 vCPU spot quota. The c types give a
+        # zone more spot capacity to draw on, and their 8 GiB is plenty, since a worker peaks at about 1 GiB in use.
         --node-count=6
-        --node-size="m7i.xlarge,m6i.xlarge,m5.xlarge"
+        --node-size="m7i.xlarge,m6i.xlarge,m5.xlarge,c7i.xlarge,c6i.xlarge,c5.xlarge"
     )
     if [[ -n "${KOPS_PERMISSIONS_BOUNDARY}" ]]; then
         create_args+=(--set="spec.iam.permissionsBoundary=${KOPS_PERMISSIONS_BOUNDARY}")
