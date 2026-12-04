@@ -59,8 +59,8 @@ Supported architectures: amd64 (default), arm64, arm, s390x, ppc64le, riscv64.
 
 ## Testing
 
-kube-router has four levels of testing, each with its own Makefile target, and each entering the automatic
-pipelines at a different point:
+kube-router has five levels of testing. The first four each have their own Makefile target, while the cloud e2e
+pipeline is a script, and the last column says where each one runs in CI:
 
 | Level | Target | Scope | Runs in CI on |
 |-------|--------|-------|---------------|
@@ -68,6 +68,7 @@ pipelines at a different point:
 | Privileged | `make test-privileged` | Real netlink/netns calls, needs root | Not wired into CI yet; run locally |
 | nftables integration | `make test-integration` | Real `nft` + kernel, no Kubernetes API | Every PR and push |
 | NetworkPolicy e2e | `make e2e-netpol` | Full kube-router deployed to a Kind cluster | Every PR and push, 4-way matrix |
+| Cloud e2e | `hack/e2e-cloud.sh` | Upstream `[sig-network]` suite on kops clusters in AWS | Manual dispatch for now |
 
 Canonically, the inner development loop is `make gofmt-fix && make lint && make test-pretty`, and that's
 also the first CI gate: the checks phase of [ci.yml](/.github/workflows/ci.yml) runs lint, unit tests, and a
@@ -200,6 +201,141 @@ E2E_LONG=1 BACKEND=nftables E2E_FOCUS='chain GC' hack/e2e-netpol.sh run-tests
 # when you're done
 hack/e2e-netpol.sh delete-cluster
 ```
+
+### Cloud e2e Tests
+
+The cloud e2e pipeline runs the upstream Kubernetes `[sig-network]` e2e suite against kube-router on real kops
+clusters in the CI AWS account, one cluster per NetworkPolicy backend, and publishes the results to
+[its results site][e2e-cloud-site]. [hack/e2e-cloud.sh](/hack/e2e-cloud.sh) does all of the work, one subcommand per
+step, and [ci-e2e-cloud.yml](/.github/workflows/ci-e2e-cloud.yml) runs those same subcommands, so you can run exactly
+what CI runs from your own machine.
+
+To run it against the CI account, your AWS CLI config needs a `kube-router` SSO session and a
+`kube-router-ci-integration` profile that assumes the pipeline's own role, `kube-router-integration`, which gives
+`OrgAdmin` holders exactly the permissions CI gets. If you don't have that access or that setup, ask a maintainer for
+both. Beyond the `aws` CLI to sign in with, it needs `go`, `git`, `curl`, `ssh-keygen`, `jq`, and `kubectl` (plus
+`gzip` for `publish` and `index`), but no sudo, since `install-tools` puts pinned copies of kops and kubetest2 in the
+run's work dir under `_output/e2e-cloud/`. A run is the subcommands in order, something like the following:
+
+```bash
+# Sign in once per session (opens a browser for MFA), since the profile chains from that sign-in
+aws sso login --sso-session kube-router
+
+# Pick a RUN_ID nobody else uses, and keep it for every step of this run
+export AWS_PROFILE=kube-router-ci-integration BACKEND=nftables RUN_ID=alice-1
+
+hack/e2e-cloud.sh install-tools
+hack/e2e-cloud.sh up
+hack/e2e-cloud.sh deploy
+hack/e2e-cloud.sh test
+hack/e2e-cloud.sh collect
+
+# Always last, and always run it, even when a step above failed
+hack/e2e-cloud.sh down
+```
+
+`up` creates the cluster (an on-demand control plane and six spot workers in whichever of three zones have spot
+capacity) and waits for it to validate, giving up unless at least four workers come up across at least two zones,
+`deploy` points kube-router's DaemonSet at the image under test by digest, and `test` runs the suite.
+`collect` then writes `results/summary.json` (and the JUnit, when the suite wrote one) and prints the summary, whose
+status is `pass`, `fail` (a deploy that failed, or a spec that failed and isn't on the expected failures list), or
+`infra-failure` (something outside kube-router went wrong, like a cluster that never came up or a spot worker that went
+away during the suite). The cluster stays up between steps, so you can rerun `deploy` with another image or `test` with
+a narrower `E2E_FOCUS` as often as you like. `down` is fine to run when there's no cluster, and since the cluster costs
+money until it's deleted, be sure to run it whatever happened before it. `publish` and `index` update the public
+results site, which is CI's job, so a local run normally skips them.
+
+The variables you'll actually set are the following, and the script's header documents the rest:
+
+- **`AWS_PROFILE`** - `NO_DEFAULT_SET` - The AWS credentials kops and kubetest2 use, `kube-router-ci-integration` for
+  the CI account.
+- **`RUN_ID`** - `$GITHUB_RUN_ID` - Lowercase letters, digits, and dashes, like your name and a number. The cluster is
+  named `e2e-<RUN_ID>-<BACKEND>.k8s.local`, so two runs that share a `RUN_ID` delete each other's clusters, and every
+  subcommand but `install-tools` and `index` refuses to run without one.
+- **`BACKEND`** - `iptables` - Which netpol backend to test (`iptables` or `nftables`). Each backend gets a cluster
+  and a work dir of its own.
+- **`KUBE_ROUTER_IMAGE`** - `cloudnativelabs/kube-router-git:master` - What `deploy` runs, either a Docker Hub
+  `repo:tag`, which it resolves to a digest once, or a `repo@sha256:...` digest from any registry.
+- **`KUBE_ROUTER_COMMIT`** - this checkout's `HEAD` - The commit the image was built from, which `collect` records in
+  `summary.json`, so set it when the image didn't come from your checkout's `HEAD`.
+- **`KUBECONFIG`** - `<work dir>/kubeconfig` - kops writes the cluster's admin credentials into it, so the script
+  refuses `~/.kube/config` or a list. If your shell already exports one, give each run a file of its own.
+- **`E2E_ADMIN_ACCESS`** - this machine's public IPv4 address - The one IPv4 address that `up` opens the cluster's
+  API, SSH, and NodePorts to. Set it when that lookup fails or finds the wrong address.
+- **`KOPS_VERSION`** / **`KUBERNETES_VERSION`** - the pins in `ci-e2e-cloud.yml` - The kops version that builds the
+  cluster and the Kubernetes version it runs, which can't be newer than kops's own minor version (`up` checks).
+- **`E2E_FOCUS`** - `\[sig-network\]` - A regex for the specs `test` runs, so that you can narrow it down to one spec
+  while you iterate.
+- **`E2E_SKIP_EXTRA`** - `NO_DEFAULT_SET` - More specs to skip, a regex added to the default skips with a `|`, while
+  `E2E_SKIP` replaces the defaults entirely.
+
+Two files in `hack/e2e-cloud/` decide which specs run and which failures count.
+[skips.txt](/hack/e2e-cloud/skips.txt) has the specs that can't run usefully on these clusters at all, like the ones
+upstream tags `[Slow]`, `[Serial]`, `[Disruptive]`, or `[Flaky]`, kube-proxy's own specs, and the IPv6 and dual-stack
+specs on these IPv4-only clusters. It's one Go regex per line, which `test` joins with `|` into the suite's skip regex.
+[expected-failures.txt](/hack/e2e-cloud/expected-failures.txt) has the specs that do run but fail today, in four
+sections: valid failures, kube-router gaps, suspected kube-router bugs, and suspected flakes. Each entry is a spec's
+exact JUnit testcase name, `[It]` included and copied from `junit_01.xml` rather than retyped, optionally preceded by
+`flaky`, a backend, or both, in that order, for example:
+
+```text
+[It] [sig-network] Topology Hints should distribute endpoints evenly
+flaky iptables [It] [sig-network] Services should be able to up and down services
+```
+
+A listed failure doesn't fail the run, but any failure that isn't listed does, and an entry with a backend only covers
+that backend. A listed spec that passes shows up as an unexpected pass in `summary.json`, the GitHub job summary, and
+the results site, without failing anything. That's a reason to revisit the entry rather than proof that it's fixed, so
+check that the pass holds up before you take the entry off the list. `flaky` entries are the exception, since their
+failures never count and their passes aren't flagged. As for which file to edit, a spec that can never pass here, or
+isn't worth running here, goes in `skips.txt`, while one that should pass once kube-router or the environment changes
+goes in `expected-failures.txt`, so that its first pass gets noticed. Either way, give it a comment saying why, and for
+an expected failure, the evidence and what would let it come off.
+
+For now, CI only runs it when a maintainer dispatches `ci-e2e-cloud.yml` from `master` (the only branch its AWS
+environment allows), either from the Actions tab or with `gh`, something like the following:
+
+```bash
+gh workflow run ci-e2e-cloud.yml -R cloudnativelabs/kube-router \
+  -f git_ref=pull/1234/head \
+  -f backends=nftables
+```
+
+Every input is optional: `git_ref` (a branch, tag, commit, or `pull/<number>/head` to build into an image, which the
+workflow pushes to the CI account's ECR repository, or empty for master's published image), `kubernetes_version` and
+`kops_version` (empty for the pins), `backends` (`both`, `iptables`, or `nftables`), and `skip_extra` (the
+`E2E_SKIP_EXTRA` regex). Only the image under test comes from `git_ref`, and the workflow and the script always come
+from `master`. Runs go one at a time, and GitHub cancels a waiting run when another one queues up behind it.
+
+**Note:** A `git_ref` dispatch runs that ref's kube-router privileged on the clusters' nodes, with the nodes' AWS
+roles, so be sure to review a fork's pull request before you dispatch it.
+
+Each backend's job ends with a short summary of its result, and every published run shows up on
+[the results site][e2e-cloud-site] with its `summary.json`, plus its JUnit when the suite got far enough to write one.
+Job logs in a public repo are public, so CI runs the script in quiet mode, where each step only prints which
+subcommand ran and whether it worked, apart from `collect`'s summary. When a CI run fails in a way the JUnit doesn't
+explain, the answer is to rerun the same steps locally, where you get the full output. A local run only shares CI's
+defaults, though, so copy `BACKEND`, `KUBE_ROUTER_IMAGE` (the full image, by digest), and `E2E_SKIP_EXTRA` from the
+`env:` header of any step in that backend's `e2e-cloud` job log, which has them even when the run failed early, and
+`KOPS_VERSION` and `KUBERNETES_VERSION` from that run's `summary.json`, which always records the versions it used.
+`summary.json` only has the image digest once `deploy` has patched the DaemonSet, which is why the image comes from the
+log instead.
+
+`KOPS_VERSION` and `KUBERNETES_VERSION` are pinned in the top-level `env` block of `ci-e2e-cloud.yml`, and the script
+reads its defaults from there, so local runs and CI use the same pair by default. `make update-deps` only moves each
+one to the latest patch within its constraint (`kops` and `kubernetes`) in
+[versions.lock.yaml](/build/dependency-updater/versions.lock.yaml), and the two constraints move together, since kops
+only supports Kubernetes up to its own minor version. So a new kops minor version is a deliberate change: move both
+constraints, do a dispatch run, and recheck the CI role's IAM permissions and the permissions boundary on kops's roles,
+which are both sized for what the current kops version does. `make update-deps` also moves `KOPS_LINUX_AMD64_SHA256`
+and `KOPS_COMMIT` with `KOPS_VERSION`, which pin the kops binary CI downloads and the commit kubetest2 gets built from,
+and `install-tools` checks both (the binary on linux/amd64) whenever `KOPS_VERSION` is the pinned one.
+
+`collect` decides a run's status from a few lines of `junit_01.xml` rather than parsing all of it, so if you change how
+it does that, be sure to run `hack/e2e-cloud/test-collect.sh`. It runs `collect` against the trimmed JUnit files in
+`hack/e2e-cloud/testdata/collect/`, checks the status and reason each one gets, and only needs `jq`.
+
+[e2e-cloud-site]: https://d17ytqjn3lbc16.cloudfront.net
 
 ## Linting and Formatting
 
