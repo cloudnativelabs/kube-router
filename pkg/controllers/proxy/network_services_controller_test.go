@@ -2385,10 +2385,11 @@ func TestBuildEndpointSliceInfo(t *testing.T) {
 			want: map[string][]string{"default/svc/http": {"10.1.0.1"}},
 		},
 		{
-			name: "nil serving is interpreted as true",
+			name: "mirrored not ready endpoints with nil serving are skipped",
 			epSlices: []*discoveryv1.EndpointSlice{
-				newTestEndpointSliceWithConditions("a", "svc", discoveryv1.EndpointConditions{Ready: new(false)},
-					http, "10.1.0.1"),
+				newTestEndpointSlice("a", "svc", true, http, "10.1.0.1"),
+				newTestEndpointSliceWithConditions("b", "svc", discoveryv1.EndpointConditions{Ready: new(false)},
+					http, "10.1.0.2"),
 			},
 			want: map[string][]string{"default/svc/http": {"10.1.0.1"}},
 		},

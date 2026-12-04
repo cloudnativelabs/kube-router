@@ -560,7 +560,7 @@ func isEndpointSliceForLeaderElection(ep *discoveryv1.EndpointSlice) bool {
 }
 
 // nodeHasEndpointsForService will get the corresponding EndpointSlice resource for a given Service
-// return true if any local, ready or serving endpoint has a NodeName matching the node name of the route
+// return true if any endpoint that can receive traffic has a NodeName matching the node name of the route
 // controller
 func (nrc *NetworkRoutingController) nodeHasEndpointsForService(svc *v1core.Service) (bool, error) {
 	// 1. Construct the lookup key from the Service object.
@@ -584,7 +584,7 @@ func (nrc *NetworkRoutingController) nodeHasEndpointsForService(svc *v1core.Serv
 
 		for _, endpoint := range es.Endpoints {
 			// EndpointSlices include not-ready endpoints; skip those the service proxy would not use.
-			if !utils.EndpointIsReadyOrServing(endpoint) {
+			if !utils.EndpointCanReceiveTraffic(endpoint) {
 				continue
 			}
 
