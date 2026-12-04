@@ -32,8 +32,9 @@
 #                    or a spec failed that isn't in hack/e2e-cloud/expected-failures.txt, infra-failure when the
 #                    suite's teardown failed, and pass otherwise. It never talks to the cluster or AWS, and it
 #                    succeeds whenever it writes summary.json.
-#   publish          Upload collect's results to runs/<date>-<RUN_ID>-<BACKEND>/ in E2E_RESULTS_BUCKET, then do what
-#                    index does. It refuses when collect didn't write a summary.json, and it never deletes anything.
+#   publish          Upload collect's results to runs/<time>-<RUN_ID>-<BACKEND>/ in E2E_RESULTS_BUCKET, where <time>
+#                    is when collect finished (like 2026-12-04T080617Z), then do what index does. It refuses when
+#                    collect didn't write a summary.json, and it never deletes anything.
 #   index            Rebuild index.json from every runs/*/summary.json in E2E_RESULTS_BUCKET, upload it along with
 #                    hack/e2e-cloud/index.html, which renders it, and have CloudFront drop its cached copy of the page.
 #   down             Delete the cluster with kubetest2 kops --down, or with kops itself if that fails, and fail if
@@ -983,7 +984,9 @@ cmd_publish() {
     # collect removes summary.json first and writes it last, so it's only here when collect finished
     [[ -s "${summary}" ]] || die "There's no ${summary#"${REPO_ROOT}/"}, since collect didn't finish, so there's" \
         "nothing to publish"
-    dir="runs/$(jq -r '"\(.finished[0:10])-\(.run_id)-\(.backend)"' "${summary}")"
+    # Named for the second collect finished, so that publishing a rerun's results never changes files that something
+    # already cached, and ci-e2e-cloud.yml builds the same address for its job summary
+    dir="runs/$(jq -r '"\(.finished | gsub(":"; ""))-\(.run_id)-\(.backend)"' "${summary}")"
     # The summary goes last, since it's what puts the run in the index, which links the JUnit
     if [[ -s "${junit}" ]]; then
         # It's mostly skipped specs, so it shrinks about 20 times, and browsers unzip it and show it as XML as usual

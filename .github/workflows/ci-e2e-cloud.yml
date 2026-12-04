@@ -341,7 +341,7 @@ jobs:
           (if .unexpected_passes == [] then empty else "", "Passed, so they can come off the expected failures list:",
             (.unexpected_passes[] | "- `\(.)`") end),
           (if $published then "", "Summary: https://d17ytqjn3lbc16.cloudfront.net/runs/" +
-            "\(.finished[0:10])-\(.run_id)-\(.backend)/summary.json, and every run:" +
+            "\(.finished | gsub(":"; ""))-\(.run_id)-\(.backend)/summary.json, and every run:" +
             " https://d17ytqjn3lbc16.cloudfront.net/" else "", "The results did not get published." end)
         ' "${summary}" >> "${GITHUB_STEP_SUMMARY}"
         jq -e '.status == "pass"' "${summary}" > /dev/null
