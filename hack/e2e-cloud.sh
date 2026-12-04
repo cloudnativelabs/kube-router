@@ -7,10 +7,11 @@
 #   install-tools    Install pinned copies of kops, kubetest2, the kubetest2 kops deployer, and the kops tester into
 #                    the work dir. Running it again only installs what's missing.
 #   up               Create the cluster with kubetest2 kops --up and wait until it validates: one on-demand
-#                    m7i.4xlarge control plane node and six spot workers, two in each of three zones, with API, SSH,
-#                    and NodePort access limited to E2E_ADMIN_ACCESS. It stops if the state store already has a
-#                    cluster by that name, but that's a check rather than a lock, so every run needs a RUN_ID of its
-#                    own.
+#                    m7i.4xlarge control plane node and one group of six spot workers that can land in any of three
+#                    zones, with API, SSH, and NodePort access limited to E2E_ADMIN_ACCESS. After validation, it gives
+#                    the workers up to 10 minutes to all be Ready, and fails unless at least 4 are, across at least 2
+#                    zones. It stops if the state store already has a cluster by that name, but that's a check rather
+#                    than a lock, so every run needs a RUN_ID of its own.
 #   deploy           Point the cluster's kube-router DaemonSet at KUBE_ROUTER_IMAGE by digest, add
 #                    --use-nftables-for-netpol=true for nftables, and wait until every kube-router pod is Ready and
 #                    runs that digest. It records what it deployed in <work dir>/image.json, and running it again
@@ -117,9 +118,9 @@
 #   hack/e2e-cloud.sh collect
 #   AWS_PROFILE=kube-router-ci-integration KUBECONFIG=/tmp/kubeconfig-nftables hack/e2e-cloud.sh down
 #
-# install-tools needs go, git, and curl, up also needs ssh-keygen for the cluster's SSH key, deploy needs curl, jq,
-# and kubectl, test needs jq and kubectl, collect needs jq, publish and index need jq, gzip, and the aws CLI, and
-# nothing needs sudo, since every tool we install lands in the work dir.
+# install-tools needs go, git, and curl, up needs ssh-keygen for the cluster's SSH key, jq, kubectl, and the aws CLI,
+# deploy needs curl, jq, and kubectl, test needs jq and kubectl, collect needs jq, publish and index need jq, gzip, and
+# the aws CLI, and nothing needs sudo, since every tool we install lands in the work dir.
 
 set -euo pipefail
 
@@ -163,6 +164,10 @@ export AWS_REGION="${AWS_REGION:-us-east-2}"
 # Three zones put the workers in three subnets, so that the suite covers kube-router's overlay and not just direct
 # routing
 KOPS_ZONES="${AWS_REGION}a,${AWS_REGION}b,${AWS_REGION}c"
+# Spot capacity can run out in a zone, so up asks for WORKERS in whichever zones have it, and settles for MIN_WORKERS
+# as long as they span at least 2 zones
+WORKERS=6
+MIN_WORKERS=4
 export KOPS_STATE_STORE="${KOPS_STATE_STORE:-s3://kube-router-kops-state-696277998595}"
 # No colon, so that setting it empty skips the boundary rather than getting the default
 KOPS_PERMISSIONS_BOUNDARY="${KOPS_PERMISSIONS_BOUNDARY-arn:aws:iam::696277998595:policy/kube-router-e2e-boundary}"
@@ -415,6 +420,26 @@ record_workers() {
     log "${CLUSTER_NAME} has $(jq length <<< "${workers}") worker nodes ${when} the suite"
 }
 
+# wait_for_workers waits until WORKERS workers are Ready, each with a zone, or SECONDS reaches $1, then fails unless at
+# least MIN_WORKERS are, across at least 2 zones. A worker can be Ready before the cloud controller labels its zone, so
+# those don't count as a zone, and a failed kubectl just counts as none Ready yet.
+wait_for_workers() {
+    local deadline="$1" ready=0 unlabeled=0 count=0 zones=""
+    while :; do
+        read -r ready unlabeled count zones <<< "$(kctl get nodes -l '!node-role.kubernetes.io/control-plane' -o json |
+            jq -r '[.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+                | .metadata.labels["topology.kubernetes.io/zone"]] | (map(values) | unique) as $zones
+            | "\(length) \(map(nulls) | length) \($zones | length) \($zones | join(","))"' || echo 0 0 0)"
+        (((ready < WORKERS || unlabeled > 0) && SECONDS < deadline)) || break
+        sleep 15
+    done
+    log "${CLUSTER_NAME} has ${ready} of ${WORKERS} workers Ready, across ${zones:-no zones}"
+    if ((ready < MIN_WORKERS || count < 2)); then
+        die "${CLUSTER_NAME} needs at least ${MIN_WORKERS} Ready workers across at least 2 zones, most likely for" \
+            "lack of spot capacity"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # kops provider
 # ---------------------------------------------------------------------------
@@ -562,11 +587,13 @@ kops_kubetest2() {
         --topology=public
         --dns=none
         --zones="${KOPS_ZONES}"
+        # With AWSSingleNodesInstanceGroup (below), kops makes one worker group across every zone's second subnet,
+        # which these extra blocks give it, so that Auto Scaling can put a worker wherever there's spot capacity
+        --network-cidr="172.20.0.0/16,172.21.0.0/16,172.22.0.0/16,172.23.0.0/16"
         --control-plane-size=m7i.4xlarge
-        # Two per zone, since kops's tester passes the last worker group's size as -num-nodes and some specs need two,
-        # and 4 vCPU each, so that both backends still fit in the CI account's 64 vCPU spot quota. The c types give a
-        # zone more spot capacity to draw on, and their 8 GiB is plenty, since a worker peaks at about 1 GiB in use.
-        --node-count=6
+        # 4 vCPU each, so that both backends still fit in the CI account's 64 vCPU spot quota. The c types give a zone
+        # more spot capacity to draw on, and their 8 GiB is plenty, since a worker peaks at about 1 GiB in use.
+        --node-count="${WORKERS}"
         --node-size="m7i.xlarge,m6i.xlarge,m5.xlarge,c7i.xlarge,c6i.xlarge,c5.xlarge"
     )
     if [[ -n "${KOPS_PERMISSIONS_BOUNDARY}" ]]; then
@@ -577,20 +604,24 @@ kops_kubetest2() {
     if [[ -n "${node_port_access:-}" ]]; then
         create_args+=(--set="spec.nodePortAccess[0]=${node_port_access}")
     fi
-    # kops create cluster has no flags for spot, so the deployer sets these on every worker group with kops edit
-    # instancegroup --set, before anything gets created
-    local spot=(
+    # kops create cluster has no flags for these, so the deployer sets them on the worker group with kops edit
+    # instancegroup --set, before anything gets created: spot only, a minSize that kops's validation settles for (up
+    # asks for the rest afterwards), and no AZ rebalancing, which would swap workers out in the middle of the suite
+    local workers=(
         spec.mixedInstancesPolicy.onDemandBase=0
         spec.mixedInstancesPolicy.onDemandAboveBase=0
         spec.mixedInstancesPolicy.spotAllocationStrategy=capacity-optimized
+        "spec.minSize=${MIN_WORKERS}"
+        spec.suspendProcesses=AZRebalance
     )
     TMPDIR="${E2E_WORK_DIR}/tmp" kubetest2 kops -v=2 \
         --cloud-provider=aws \
         --cluster-name="${CLUSTER_NAME}" \
         --kops-binary-path="${TOOLS_DIR}/kops" \
         --create-args="${create_args[*]}" \
-        "${spot[@]/#/--node-instance-group-overrides=}" \
+        "${workers[@]/#/--node-instance-group-overrides=}" \
         --env="KUBECONFIG=${KUBECONFIG}" \
+        --env=KOPS_FEATURE_FLAGS=AWSSingleNodesInstanceGroup \
         "$@"
 }
 
@@ -656,6 +687,14 @@ provider_kops_up() {
     if ! kops validate cluster --name "${CLUSTER_NAME}"; then
         die "kops validate cluster failed for ${CLUSTER_NAME} after up, see its output above"
     fi
+    # kops never sets the group's desired capacity, so it started at minSize, which is all kops's validation waits for
+    if ! aws autoscaling set-desired-capacity --auto-scaling-group-name "nodes.${CLUSTER_NAME}" \
+        --desired-capacity "${WORKERS}"; then
+        die "Couldn't ask nodes.${CLUSTER_NAME} for ${WORKERS} workers, see the aws CLI's error above"
+    fi
+    # A spot worker takes about 2 minutes from launch to joining, so this leaves room for launches that fail in a dry
+    # zone to be retried in another
+    wait_for_workers $((SECONDS + 10 * 60))
     log "${CLUSTER_NAME} is up and validated"
 }
 
@@ -886,7 +925,8 @@ cmd_collect() {
                 then ["infra-failure", "the suite setup failed"]
             elif $specs | all(.result == "skipped") then ["infra-failure", "no specs ran"]
             elif $before == null or $after == null then ["infra-failure", "test did not record the workers"]
-            elif ($gone + $new) != [] then ["infra-failure", "workers went away or got replaced during the suite"]
+            # A worker that only joined late is fine, since up settles for fewer than it asks for
+            elif $gone != [] then ["infra-failure", "workers went away or got replaced during the suite"]
             elif $deploy != 0 then ["fail", "deploy failed"]
             elif $unlisted != [] then ["fail", "specs failed that are not on the expected failures list"]
             else ["pass", ""] end) as [$status, $reason]
