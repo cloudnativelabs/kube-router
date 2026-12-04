@@ -61,3 +61,60 @@ func TestEndpointIsReadyOrServing(t *testing.T) {
 		})
 	}
 }
+
+func TestEndpointIsReady(t *testing.T) {
+	tests := []struct {
+		name  string
+		ready *bool
+		want  bool
+	}{
+		{name: "nil is interpreted as true", want: true},
+		{name: "explicit true", ready: new(true), want: true},
+		{name: "explicit false", ready: new(false), want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ep := discoveryv1.Endpoint{Conditions: discoveryv1.EndpointConditions{Ready: test.ready}}
+			assert.Equal(t, test.want, EndpointIsReady(ep))
+		})
+	}
+}
+
+func TestEndpointIsServing(t *testing.T) {
+	tests := []struct {
+		name    string
+		serving *bool
+		want    bool
+	}{
+		{name: "nil is interpreted as true", want: true},
+		{name: "explicit true", serving: new(true), want: true},
+		{name: "explicit false", serving: new(false), want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ep := discoveryv1.Endpoint{Conditions: discoveryv1.EndpointConditions{Serving: test.serving}}
+			assert.Equal(t, test.want, EndpointIsServing(ep))
+		})
+	}
+}
+
+func TestEndpointIsTerminating(t *testing.T) {
+	tests := []struct {
+		name        string
+		terminating *bool
+		want        bool
+	}{
+		{name: "nil is interpreted as false", want: false},
+		{name: "explicit true", terminating: new(true), want: true},
+		{name: "explicit false", terminating: new(false), want: false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ep := discoveryv1.Endpoint{Conditions: discoveryv1.EndpointConditions{Terminating: test.terminating}}
+			assert.Equal(t, test.want, EndpointIsTerminating(ep))
+		})
+	}
+}

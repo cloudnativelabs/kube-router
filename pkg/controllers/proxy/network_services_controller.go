@@ -1116,9 +1116,9 @@ func (nsc *NetworkServicesController) buildEndpointSliceInfo() endpointSliceInfo
 						isLocal:       isLocal,
 						isIPv4:        isIPv4,
 						isIPv6:        isIPv6,
-						isReady:       ep.Conditions.Ready == nil || *ep.Conditions.Ready,
-						isServing:     ep.Conditions.Serving == nil || *ep.Conditions.Serving,
-						isTerminating: ep.Conditions.Terminating != nil && *ep.Conditions.Terminating,
+						isReady:       utils.EndpointIsReady(ep),
+						isServing:     utils.EndpointIsServing(ep),
+						isTerminating: utils.EndpointIsTerminating(ep),
 					})
 				}
 				endpointsMap[svcID] = endpoints
