@@ -234,8 +234,9 @@ hack/e2e-cloud.sh collect
 hack/e2e-cloud.sh down
 ```
 
-`up` creates the cluster (an on-demand control plane and six spot workers, two in each of three zones) and waits for
-it to validate, `deploy` points kube-router's DaemonSet at the image under test by digest, and `test` runs the suite.
+`up` creates the cluster (an on-demand control plane and six spot workers in whichever of three zones have spot
+capacity) and waits for it to validate, giving up unless at least four workers come up across at least two zones,
+`deploy` points kube-router's DaemonSet at the image under test by digest, and `test` runs the suite.
 `collect` then writes `results/summary.json` (and the JUnit, when the suite wrote one) and prints the summary, whose
 status is `pass`, `fail` (a deploy that failed, or a spec that failed and isn't on the expected failures list), or
 `infra-failure` (something outside kube-router went wrong, like a cluster that never came up or a spot worker that went
