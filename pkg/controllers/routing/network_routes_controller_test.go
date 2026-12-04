@@ -1899,9 +1899,31 @@ func Test_nodeHasEndpointsForService_readiness(t *testing.T) {
 			want:      true,
 		},
 		{
-			name:      "local serving terminating endpoint is counted",
+			name: "local serving terminating endpoint is counted",
+			endpoints: []discoveryv1.Endpoint{
+				{
+					Addresses:  []string{"172.20.1.1"},
+					NodeName:   new("node-1"),
+					Conditions: discoveryv1.EndpointConditions{Ready: new(false), Serving: new(true), Terminating: new(true)},
+				},
+			},
+			want: true,
+		},
+		{
+			name:      "local serving endpoint that is not terminating is not counted",
 			endpoints: []discoveryv1.Endpoint{localEndpoint("172.20.1.1", false, true)},
-			want:      true,
+			want:      false,
+		},
+		{
+			name: "local mirrored not ready endpoint with nil serving is not counted",
+			endpoints: []discoveryv1.Endpoint{
+				{
+					Addresses:  []string{"172.20.1.1"},
+					NodeName:   new("node-1"),
+					Conditions: discoveryv1.EndpointConditions{Ready: new(false)},
+				},
+			},
+			want: false,
 		},
 		{
 			name: "not-ready local endpoint is not counted when only a remote endpoint is ready",

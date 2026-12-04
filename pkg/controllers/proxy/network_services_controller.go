@@ -1074,10 +1074,10 @@ func (nsc *NetworkServicesController) buildEndpointSliceInfo() endpointSliceInfo
 		//     protocol: TCP
 		//
 		for _, ep := range es.Endpoints {
-			// We should only look at endpoints that are ready or serving if we want to be compliant with the
+			// We should only look at endpoints that can receive traffic if we want to be compliant with the
 			// upstream expectations of a network provider
-			if !utils.EndpointIsReadyOrServing(ep) {
-				klog.V(2).Infof("Endpoint (with addresses %s) does not have a ready or serving status, skipping...",
+			if !utils.EndpointCanReceiveTraffic(ep) {
+				klog.V(2).Infof("Endpoint (with addresses %s) is neither ready nor terminating and serving, skipping...",
 					ep.Addresses)
 				continue
 			}

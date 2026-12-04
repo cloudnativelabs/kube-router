@@ -7,7 +7,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 )
 
-func TestEndpointIsReadyOrServing(t *testing.T) {
+func TestEndpointCanReceiveTraffic(t *testing.T) {
 	// Based on the Kubernetes EndpointSlices conditions documentation:
 	// https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions
 	// Ready is publishNotReadyAddresses || (serving && !terminating).
@@ -80,11 +80,36 @@ func TestEndpointIsReadyOrServing(t *testing.T) {
 			},
 			want: true,
 		},
+		// Producers other than the EndpointSlice controller don't have to follow the rule above, so we also cover
+		// nil conditions and the not ready, serving, not terminating combination it would otherwise rule out
+		{
+			name:       "nil conditions are interpreted as ready",
+			conditions: discoveryv1.EndpointConditions{},
+			want:       true,
+		},
+		{
+			// The EndpointSlice mirroring controller only sets ready, this is a mirrored notReadyAddresses entry
+			name:       "mirrored not ready endpoint with nil serving and terminating",
+			conditions: discoveryv1.EndpointConditions{Ready: new(false)},
+			want:       false,
+		},
+		{
+			name: "not ready and serving but not terminating",
+			conditions: discoveryv1.EndpointConditions{
+				Ready: new(false), Serving: new(true), Terminating: new(false),
+			},
+			want: false,
+		},
+		{
+			name:       "not ready and terminating with nil serving",
+			conditions: discoveryv1.EndpointConditions{Ready: new(false), Terminating: new(true)},
+			want:       true,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, EndpointIsReadyOrServing(discoveryv1.Endpoint{Conditions: test.conditions}))
+			assert.Equal(t, test.want, EndpointCanReceiveTraffic(discoveryv1.Endpoint{Conditions: test.conditions}))
 		})
 	}
 }

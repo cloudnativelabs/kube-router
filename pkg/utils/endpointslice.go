@@ -22,11 +22,11 @@ func EndpointIsTerminating(ep discoveryv1.Endpoint) bool {
 	return ep.Conditions.Terminating != nil && *ep.Conditions.Terminating
 }
 
-// EndpointIsReadyOrServing returns true when an EndpointSlice endpoint should receive service traffic.
+// EndpointCanReceiveTraffic reports whether an EndpointSlice endpoint should receive service traffic.
 //
-// Unlike the legacy Endpoints API, EndpointSlices keep ready and not-ready endpoints in the same list, so
-// consumers must inspect the endpoint conditions. An endpoint is usable when it is ready or when it is still
-// serving, which allows terminating endpoints to keep serving traffic during a rolling update.
-func EndpointIsReadyOrServing(ep discoveryv1.Endpoint) bool {
-	return EndpointIsReady(ep) || EndpointIsServing(ep)
+// We match kube-proxy here: an endpoint is usable when it's ready, or when it's terminating but still serving so
+// that it can keep handling traffic during a rolling update. Requiring terminating keeps a nil serving condition,
+// which the EndpointSlice mirroring controller always leaves unset, from overriding an explicit ready=false.
+func EndpointCanReceiveTraffic(ep discoveryv1.Endpoint) bool {
+	return EndpointIsReady(ep) || (EndpointIsServing(ep) && EndpointIsTerminating(ep))
 }
