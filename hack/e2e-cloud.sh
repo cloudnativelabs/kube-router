@@ -29,8 +29,9 @@
 #                    status is infra-failure when up failed or deploy never finished, fail when deploy failed before
 #                    test could run, infra-failure when test wrote no complete JUnit or worker records, the suite was
 #                    cut short or never got past its setup, or a worker went away during it, fail when deploy failed
-#                    or a spec failed that isn't in hack/e2e-cloud/expected-failures.txt, and pass otherwise. It
-#                    never talks to the cluster or AWS, and it succeeds whenever it writes summary.json.
+#                    or a spec failed that isn't in hack/e2e-cloud/expected-failures.txt, infra-failure when the
+#                    suite's teardown failed, and pass otherwise. It never talks to the cluster or AWS, and it
+#                    succeeds whenever it writes summary.json.
 #   publish          Upload collect's results to runs/<date>-<RUN_ID>-<BACKEND>/ in E2E_RESULTS_BUCKET, then do what
 #                    index does. It refuses when collect didn't write a summary.json, and it never deletes anything.
 #   index            Rebuild index.json from every runs/*/summary.json in E2E_RESULTS_BUCKET, upload it along with
@@ -898,9 +899,14 @@ cmd_collect() {
             | gsub("&amp;"; "&");
         def failed: IN("failed", "panicked", "timedout", "interrupted", "aborted");
         def text: if . == "" then null else . end;
+        def setup: test("^\\[(BeforeSuite|SynchronizedBeforeSuite|ReportBeforeSuite)\\]");
         [inputs] as $lines
         | [$lines[] | capture("<testcase name=\"(?<name>[^\"]*)\" classname=\"[^\"]*\" status=\"(?<status>[a-z]+)\"";
             "g")] as $cases
+        # Every testcase but the [It] ones is a suite node, and each parallel process can report its own copy
+        | [$cases[] | select((.name | startswith("[It] ") | not) and (.status | failed)) | .name | unxml]
+            as $suite_failures
+        | ([$suite_failures[] | select(setup | not)] | unique) as $teardown
         | [$lines[] | capture("<testsuites [^>]*time=\"(?<t>[0-9.]+)\"").t | tonumber | round][0] as $seconds
         | [$lines[] | capture("\"SpecialSuiteFailureReason\" value=\"(?<r>[^\"]+)\"").r | unxml][0] as $cut_short
         | [$cases | map(select(.name | startswith("[It] "))) | group_by(.name)[] | {name: (.[0].name | unxml),
@@ -921,14 +927,15 @@ cmd_collect() {
             elif $junit | not then ["infra-failure", "test did not write junit_01.xml"]
             elif ($lines | any(contains("</testsuites>")) | not) then ["infra-failure", "junit_01.xml is incomplete"]
             elif $cut_short then ["infra-failure", "the suite ended early: \($cut_short)"]
-            elif $cases | any((.name | IN("[BeforeSuite]", "[SynchronizedBeforeSuite]")) and (.status | failed))
-                then ["infra-failure", "the suite setup failed"]
+            elif $suite_failures | any(setup) then ["infra-failure", "the suite setup failed"]
             elif $specs | all(.result == "skipped") then ["infra-failure", "no specs ran"]
             elif $before == null or $after == null then ["infra-failure", "test did not record the workers"]
             # A worker that only joined late is fine, since up settles for fewer than it asks for
             elif $gone != [] then ["infra-failure", "workers went away or got replaced during the suite"]
             elif $deploy != 0 then ["fail", "deploy failed"]
             elif $unlisted != [] then ["fail", "specs failed that are not on the expected failures list"]
+            # Teardown runs after every spec, so it never explains a failed spec, and only keeps the run from passing
+            elif $teardown != [] then ["infra-failure", "the suite teardown failed: \($teardown | join(", "))"]
             else ["pass", ""] end) as [$status, $reason]
         | {run_id: $run_id, backend: $backend, cluster: $cluster, status: $status, reason: ($reason | text),
             narrowed: ([$narrowing.focus, $narrowing.skip, $narrowing.skip_extra] | any(. != null)),

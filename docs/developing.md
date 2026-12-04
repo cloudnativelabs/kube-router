@@ -331,6 +331,10 @@ which are both sized for what the current kops version does. `make update-deps` 
 and `KOPS_COMMIT` with `KOPS_VERSION`, which pin the kops binary CI downloads and the commit kubetest2 gets built from,
 and `install-tools` checks both (the binary on linux/amd64) whenever `KOPS_VERSION` is the pinned one.
 
+`collect` decides a run's status from a few lines of `junit_01.xml` rather than parsing all of it, so if you change how
+it does that, be sure to run `hack/e2e-cloud/test-collect.sh`. It runs `collect` against the trimmed JUnit files in
+`hack/e2e-cloud/testdata/collect/`, checks the status and reason each one gets, and only needs `jq`.
+
 [e2e-cloud-site]: https://d17ytqjn3lbc16.cloudfront.net
 
 ## Linting and Formatting

@@ -24,8 +24,8 @@
 <p>The upstream Kubernetes [sig-network] e2e suite against kube-router on kops clusters, newest run first, for each
 NetworkPolicy backend. A run fails when the kube-router image under test doesn't deploy, or a spec fails that isn't
 on kube-router's expected failures list, and an infra-failure says nothing about kube-router either way (the cluster
-didn't come up, a worker went away during the suite, or the suite didn't finish). A narrowed run used its own focus or
-skips instead of the defaults, so its status only covers the specs it ran.</p>
+didn't come up, a worker went away during the suite, or the suite didn't finish cleanly). A narrowed run used its own
+focus or skips instead of the defaults, so its status only covers the specs it ran.</p>
 <p id="message" class="muted">Loading index.json...</p>
 <div id="backends"></div>
 <script>
