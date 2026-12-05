@@ -68,7 +68,7 @@ pipeline is a script, and the last column says where each one runs in CI:
 | Privileged | `make test-privileged` | Real netlink/netns calls, needs root | Not wired into CI yet; run locally |
 | nftables integration | `make test-integration` | Real `nft` + kernel, no Kubernetes API | Every PR and push |
 | NetworkPolicy e2e | `make e2e-netpol` | Full kube-router deployed to a Kind cluster | Every PR and push, 4-way matrix |
-| Cloud e2e | `hack/e2e-cloud.sh` | Upstream `[sig-network]` suite on kops clusters in AWS | Manual dispatch for now |
+| Cloud e2e | `hack/e2e-cloud.sh` | Upstream `[sig-network]` suite on kops clusters in AWS | Weekly, and on dispatch |
 
 Canonically, the inner development loop is `make gofmt-fix && make lint && make test-pretty`, and that's
 also the first CI gate: the checks phase of [ci.yml](/.github/workflows/ci.yml) runs lint, unit tests, and a
@@ -292,8 +292,9 @@ isn't worth running here, goes in `skips.txt`, while one that should pass once k
 goes in `expected-failures.txt`, so that its first pass gets noticed. Either way, give it a comment saying why, and for
 an expected failure, the evidence and what would let it come off.
 
-For now, CI only runs it when a maintainer dispatches `ci-e2e-cloud.yml` from `master` (the only branch its AWS
-environment allows), either from the Actions tab or with `gh`, something like the following:
+CI runs it once a week, early Saturday morning US Central time, against master's published image with both backends
+and the pinned versions. A maintainer can also dispatch `ci-e2e-cloud.yml` from `master` (the only branch its AWS
+environment allows) at any time, either from the Actions tab or with `gh`, something like the following:
 
 ```bash
 gh workflow run ci-e2e-cloud.yml -R cloudnativelabs/kube-router \
@@ -305,7 +306,8 @@ Every input is optional: `git_ref` (a branch, tag, commit, or `pull/<number>/hea
 workflow pushes to the CI account's ECR repository, or empty for master's published image), `kubernetes_version` and
 `kops_version` (empty for the pins), `backends` (`both`, `iptables`, or `nftables`), and `skip_extra` (the
 `E2E_SKIP_EXTRA` regex). Only the image under test comes from `git_ref`, and the workflow and the script always come
-from `master`. Runs go one at a time, and GitHub cancels a waiting run when another one queues up behind it.
+from `master`. Runs go one at a time, the weekly one included, and GitHub cancels a waiting run when another one queues
+up behind it.
 
 **Note:** A `git_ref` dispatch runs that ref's kube-router privileged on the clusters' nodes, with the nodes' AWS
 roles, so be sure to review a fork's pull request before you dispatch it.
