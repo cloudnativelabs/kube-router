@@ -4,9 +4,13 @@
 # hack/e2e-cloud.sh does the work, so a maintainer can run the same phases from their own machine.
 name: ci-e2e-cloud
 
-# Manual runs only for now. The jobs that hold AWS credentials use the aws-integration environment, so this workflow
-# must never run on pull_request or pull_request_target, which would hand those credentials to fork code.
+# Weekly, plus manual runs. A scheduled run has no inputs, so it's the same as a dispatch that leaves every input at its
+# default. The jobs that hold AWS credentials use the aws-integration environment, so this workflow must never run on
+# pull_request or pull_request_target, which would hand those credentials to fork code.
 on:
+  schedule:
+  # 00:30 CST (01:30 CDT) Saturday, so that the results are there by Saturday morning in the US
+  - cron: '30 6 * * 6'
   workflow_dispatch:
     inputs:
       git_ref:
@@ -192,11 +196,14 @@ jobs:
         echo "Pushed kube-router-e2e:${SHA}, which is ${digest}"
         echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
 
-  # Both backends test the same image, so we resolve master's moving tag to a digest once, or take the git_ref one
+  # Both backends test the same image, so we resolve master's moving tag to a digest once, or take the git_ref one. A
+  # fork that turns Actions on gets the schedule too, without the AWS access to use it, so its scheduled runs stop here.
   image:
     name: pick the image under test
     needs: [ecr, push]
-    if: ${{ !cancelled() && !failure() }}
+    if: >-
+      ${{ !cancelled() && !failure() &&
+      (github.event_name != 'schedule' || github.repository == 'cloudnativelabs/kube-router') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -422,10 +429,11 @@ jobs:
 
   # Both backends publish at once, so each can upload an index that's missing the other's run. Summaries are never
   # deleted, so this one, which the workflow's concurrency keeps from racing other runs', lists every run published.
+  # A run where e2e never started published nothing, so it skips this.
   index:
     name: rebuild the results index
     needs: e2e
-    if: ${{ always() }}
+    if: ${{ always() && needs.e2e.result != 'skipped' }}
     runs-on: ubuntu-latest
     environment: aws-integration
     permissions:
