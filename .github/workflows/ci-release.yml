@@ -24,6 +24,8 @@ jobs:
     # Check out the repository so GoReleaser has access to the full git history and source.
     - name: Check out code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      with:
+        fetch-depth: 0
 
     # Install the Go toolchain at the pinned version with module caching enabled.
     - name: Set up Go
