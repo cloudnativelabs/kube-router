@@ -45,8 +45,6 @@ go.work.sum
 .env
 
 # AI stuff
-/.plans
-/.reviews
 /.opencode
 /.claude
 /.codegraph
