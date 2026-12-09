@@ -311,10 +311,13 @@ cancels a waiting run when another one queues up behind it.
 
 The easiest way to test a pull request is to comment `/e2e-cloud` on it as the comment's first line, followed by
 `iptables` or `nftables` if you only want to test that backend.
-[ci-e2e-cloud-comment.yml](/.github/workflows/ci-e2e-cloud-comment.yml) then dispatches `ci-e2e-cloud.yml` with the
-pull request's head commit as `git_ref` and replies with that commit and a link to the run. Only comments from someone
-with write access to the repo start a run, and it ignores anyone else's apart from a line in its log. The commit is
-whatever the head was when you commented, so if the reply names one you haven't reviewed, cancel the run. As with any
+[ci-e2e-cloud-comment.yml](/.github/workflows/ci-e2e-cloud-comment.yml) then waits for the rest of CI (lint, unit
+tests, the build, the Kind e2e, and anything else that runs on the pull request's head commit) to pass, and once it
+has, dispatches `ci-e2e-cloud.yml` with that commit as `git_ref` and replies with a link to the run. If any of CI fails,
+the pull request gets a new commit while it waits, or CI still hasn't finished after two hours, it replies with why and
+doesn't start anything, so comment again once that's sorted out. Only comments from someone with write access to the
+repo count, and it ignores anyone else's apart from a line in its log. The commit is whatever the head was when you
+commented, and every reply names it, so if it's one you haven't reviewed, cancel the run. As with any
 `git_ref` run, only kube-router's image comes from the pull request, while the DaemonSet around it (its RBAC,
 arguments, and the like) comes from kops's `networking.kuberouter` addon, so a pull request that changes those won't
 get tested with its changes.
