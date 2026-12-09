@@ -1,7 +1,7 @@
 # Starts ci-e2e-cloud.yml against a pull request when a maintainer comments /e2e-cloud on it, optionally followed by
-# iptables or nftables to only test that backend. It hands ci-e2e-cloud.yml the pull request's head commit as git_ref,
-# whose build job is what compiles it, so nothing from the pull request ever runs here, and issue_comment always runs
-# master's copy of this workflow whatever the pull request changes.
+# iptables or nftables to only test that backend, once CI has passed on the pull request's head commit. It hands
+# ci-e2e-cloud.yml that commit as git_ref, whose build job is what compiles it, so nothing from the pull request ever
+# runs here, and issue_comment always runs master's copy of this workflow whatever the pull request changes.
 name: ci-e2e-cloud-comment
 
 # issue_comment can't filter on a comment's text, so every new comment on every issue and pull request starts a run,
@@ -24,7 +24,8 @@ jobs:
     permissions:
       actions: write
       pull-requests: write
-    timeout-minutes: 5
+    # The wait for CI below, plus a few minutes for everything else
+    timeout-minutes: 130
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.issue.number }}
@@ -55,20 +56,71 @@ jobs:
         echo "backends=${backends}" >> "${GITHUB_OUTPUT}"
 
     # The head commit as of the comment, rather than pull/<number>/head, which ci-e2e-cloud.yml would only resolve once
-    # it got past any run ahead of it, and the reply names the commit, so that whoever asked can check it's the one they
-    # reviewed
-    - name: Start ci-e2e-cloud on the pull request's head commit
+    # it got past any run ahead of it, and every reply names it, so that whoever asked can check it's the one they
+    # reviewed. CI has to pass on it first, so that e2e-cloud never spends hours on a commit that fails its own checks,
+    # and a push while we wait means giving up, rather than testing a commit the pull request has moved past.
+    - name: Wait for CI to pass on the pull request's head commit
+      id: ci
       if: ${{ steps.command.outputs.backends != '' }}
       env:
         BACKENDS: ${{ steps.command.outputs.backends }}
+        WAIT_MINUTES: 120
       run: |
-        sha="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha)"
+        reply() { gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --silent -f body="$1"; }
+        head_sha() { gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha; }
+        sha="$(head_sha)"
         [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "PR #${PR}'s head commit came back as '${sha}'" >&2; exit 1; }
+        echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+        # The latest run of each workflow on the commit decides, and one that's waiting for someone to approve it isn't
+        # done yet. It only counts as passed once continuous-integration has a run, since right after a push, the
+        # workflows' runs may not all exist yet.
+        # shellcheck disable=SC2016 # The $s are jq's variables, not the shell's
+        state='[.workflow_runs | group_by(.path)[] | max_by(.id)]
+          | [.[] | select(.status == "completed" and .conclusion != "action_required")] as $done
+          | [$done[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
+            | .name] as $failed
+          | if $failed != [] then "failed " + ($failed | join(", "))
+            elif length == ($done | length) and any(.[]; .path == ".github/workflows/ci.yml") then "passed"
+            else "waiting" end'
+        # Says why we didn't start e2e-cloud and when to ask again, then stops without failing the job
+        give_up() {
+          reply "$1, so I didn't start e2e-cloud. Comment \`/e2e-cloud\` again $2."
+          exit 0
+        }
+        deadline=$((SECONDS + WAIT_MINUTES * 60))
+        replied=false
+        while :; do
+          head="$(head_sha)"
+          [[ "${head}" == "${sha}" ]] ||
+            give_up "This pull request moved from ${sha} to ${head} while I waited for CI" "to test the new commit"
+          ci="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${sha}&per_page=100" --jq "${state}")"
+          echo "CI on ${sha}: ${ci}"
+          case "${ci}" in
+            passed)
+              echo "passed=true" >> "${GITHUB_OUTPUT}"
+              exit 0 ;;
+            failed*) give_up "CI failed on ${sha} (${ci#failed })" "once it passes" ;;
+          esac
+          ((SECONDS < deadline)) ||
+            give_up "CI on ${sha} still hadn't finished after ${WAIT_MINUTES} minutes" "once it has"
+          if [[ "${replied}" == false ]]; then
+            reply "Waiting for CI to pass on ${sha} before starting e2e-cloud (${BACKENDS})."
+            replied=true
+          fi
+          sleep 60
+        done
+
+    - name: Start ci-e2e-cloud
+      if: ${{ steps.ci.outputs.passed == 'true' }}
+      env:
+        BACKENDS: ${{ steps.command.outputs.backends }}
+        SHA: ${{ steps.ci.outputs.sha }}
+      run: |
         url="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci-e2e-cloud.yml/dispatches" -f ref=master \
-          -f "inputs[git_ref]=${sha}" -f "inputs[backends]=${BACKENDS}" -f "inputs[pr]=${PR}" \
+          -f "inputs[git_ref]=${SHA}" -f "inputs[backends]=${BACKENDS}" -f "inputs[pr]=${PR}" \
           -F return_run_details=true --jq .html_url)"
         url="${url:-${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/ci-e2e-cloud.yml}"
-        echo "Started ${url} on ${sha}"
-        reply="Started [e2e-cloud](${url}) (${BACKENDS}) on ${sha}. If another run is going, this one waits for it,"
+        echo "Started ${url} on ${SHA}"
+        reply="Started [e2e-cloud](${url}) (${BACKENDS}) on ${SHA}. If another run is going, this one waits for it,"
         reply+=" and GitHub cancels this one if another gets queued behind it while it waits."
         gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --silent -f body="${reply}"
