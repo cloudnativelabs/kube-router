@@ -324,6 +324,10 @@ with those nodes' AWS roles, so be sure to review a fork's pull request before y
 
 Each backend's job ends with a short summary of its result, and every published run shows up on
 [the results site][e2e-cloud-site] with its `summary.json`, plus its JUnit when the suite got far enough to write one.
+A `git_ref` run, `/e2e-cloud` included, also gives the commit it tested an `e2e-cloud (<backend>)` status for each
+backend, pending while it runs and then that backend's result, linking to its job, so the results show up with the
+rest of a pull request's checks.
+
 Job logs in a public repo are public, so CI runs the script in quiet mode, where each step only prints which
 subcommand ran and whether it worked, apart from `collect`'s summary. When a CI run fails in a way the JUnit doesn't
 explain, the answer is to rerun the same steps locally, where you get the full output. A local run only shares CI's

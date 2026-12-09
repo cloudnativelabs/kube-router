@@ -88,6 +88,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      statuses: write
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
@@ -105,6 +106,22 @@ jobs:
         [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "'${GIT_REF}' resolved to '${sha}'" >&2; exit 1; }
         echo "${GIT_REF} is ${sha}"
         echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+    # As soon as we know the commit, so that a pull request shows the run from the start, and status at the end replaces
+    # these with the results
+    - name: Mark the commit pending
+      env:
+        SHA: ${{ steps.ref.outputs.sha }}
+        BACKENDS: ${{ inputs.backends }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        selected=("${BACKENDS}")
+        [[ "${BACKENDS}" != both ]] || selected=(iptables nftables)
+        for backend in "${selected[@]}"; do
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state=pending -f description=Running \
+            -f context="e2e-cloud (${backend})" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        done
 
     - name: Assume the integration role
       uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
@@ -468,3 +485,42 @@ jobs:
     - name: Rebuild index.json
       if: ${{ always() }}
       run: hack/e2e-cloud.sh index
+
+  # Replaces the pending statuses ecr gave a git_ref run's commit with each backend's result, which shows up in the
+  # checks of any pull request whose head that commit is. It's a job of its own so that the ones with AWS credentials
+  # don't need to write statuses, and it gets the e2e jobs' results from the API, since needs only has them combined.
+  status:
+    name: report the results to the commit
+    needs: [ecr, e2e]
+    if: ${{ always() && needs.ecr.outputs.sha != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      statuses: write
+    timeout-minutes: 5
+    steps:
+    - name: Set each backend's status
+      env:
+        SHA: ${{ needs.ecr.outputs.sha }}
+        BACKENDS: ${{ inputs.backends }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+        # Each job's latest attempt, so that a re-run reports its own results
+        jobs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+          --jq '.jobs[] | [.name, .conclusion // "", .html_url] | @tsv')"
+        selected=("${BACKENDS}")
+        [[ "${BACKENDS}" != both ]] || selected=(iptables nftables)
+        for backend in "${selected[@]}"; do
+          job="$(awk -F '\t' -v name="e2e-cloud (${backend})" '$1 == name' <<< "${jobs}")"
+          IFS=$'\t' read -r _ conclusion url <<< "${job}"
+          case "${conclusion}" in
+            success) state=success description=Passed ;;
+            cancelled) state=error description=Cancelled ;;
+            "" | skipped) state=failure description="Never got as far as the tests" url="${run_url}" ;;
+            *) state=failure description="Failed, see the job's summary" ;;
+          esac
+          echo "e2e-cloud (${backend}): ${state}, ${description}"
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${SHA}" --silent -f state="${state}" \
+            -f description="${description}" -f context="e2e-cloud (${backend})" -f target_url="${url}"
+        done
