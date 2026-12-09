@@ -68,7 +68,7 @@ pipeline is a script, and the last column says where each one runs in CI:
 | Privileged | `make test-privileged` | Real netlink/netns calls, needs root | Not wired into CI yet; run locally |
 | nftables integration | `make test-integration` | Real `nft` + kernel, no Kubernetes API | Every PR and push |
 | NetworkPolicy e2e | `make e2e-netpol` | Full kube-router deployed to a Kind cluster | Every PR and push, 4-way matrix |
-| Cloud e2e | `hack/e2e-cloud.sh` | Upstream `[sig-network]` suite on kops clusters in AWS | Weekly, and on dispatch |
+| Cloud e2e | `hack/e2e-cloud.sh` | Upstream `[sig-network]` suite on kops clusters in AWS | Weekly, or on request |
 
 Canonically, the inner development loop is `make gofmt-fix && make lint && make test-pretty`, and that's
 also the first CI gate: the checks phase of [ci.yml](/.github/workflows/ci.yml) runs lint, unit tests, and a
@@ -304,13 +304,23 @@ gh workflow run ci-e2e-cloud.yml -R cloudnativelabs/kube-router \
 
 Every input is optional: `git_ref` (a branch, tag, commit, or `pull/<number>/head` to build into an image, which the
 workflow pushes to the CI account's ECR repository, or empty for master's published image), `kubernetes_version` and
-`kops_version` (empty for the pins), `backends` (`both`, `iptables`, or `nftables`), and `skip_extra` (the
-`E2E_SKIP_EXTRA` regex). Only the image under test comes from `git_ref`, and the workflow and the script always come
-from `master`. Runs go one at a time, the weekly one included, and GitHub cancels a waiting run when another one queues
-up behind it.
+`kops_version` (empty for the pins), `backends` (`both`, `iptables`, or `nftables`), `skip_extra` (the
+`E2E_SKIP_EXTRA` regex), and `pr` (which only goes in the run's name). Only the image under test comes from `git_ref`,
+and the workflow and the script always come from `master`. Runs go one at a time, the weekly one included, and GitHub
+cancels a waiting run when another one queues up behind it.
 
-**Note:** A `git_ref` dispatch runs that ref's kube-router privileged on the clusters' nodes, with the nodes' AWS
-roles, so be sure to review a fork's pull request before you dispatch it.
+The easiest way to test a pull request is to comment `/e2e-cloud` on it as the comment's first line, followed by
+`iptables` or `nftables` if you only want to test that backend.
+[ci-e2e-cloud-comment.yml](/.github/workflows/ci-e2e-cloud-comment.yml) then dispatches `ci-e2e-cloud.yml` with the
+pull request's head commit as `git_ref` and replies with that commit and a link to the run. Only comments from someone
+with write access to the repo start a run, and it ignores anyone else's apart from a line in its log. The commit is
+whatever the head was when you commented, so if the reply names one you haven't reviewed, cancel the run. As with any
+`git_ref` run, only kube-router's image comes from the pull request, while the DaemonSet around it (its RBAC,
+arguments, and the like) comes from kops's `networking.kuberouter` addon, so a pull request that changes those won't
+get tested with its changes.
+
+**Note:** A `git_ref` run, `/e2e-cloud` included, runs that ref's kube-router on the e2e AWS account's clusters' nodes,
+with those nodes' AWS roles, so be sure to review a fork's pull request before you start one.
 
 Each backend's job ends with a short summary of its result, and every published run shows up on
 [the results site][e2e-cloud-site] with its `summary.json`, plus its JUnit when the suite got far enough to write one.
