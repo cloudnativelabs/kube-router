@@ -1,0 +1,74 @@
+# Starts ci-e2e-cloud.yml against a pull request when a maintainer comments /e2e-cloud on it, optionally followed by
+# iptables or nftables to only test that backend. It hands ci-e2e-cloud.yml the pull request's head commit as git_ref,
+# whose build job is what compiles it, so nothing from the pull request ever runs here, and issue_comment always runs
+# master's copy of this workflow whatever the pull request changes.
+name: ci-e2e-cloud-comment
+
+# issue_comment can't filter on a comment's text, so every new comment on every issue and pull request starts a run,
+# and the job's if turns all but /e2e-cloud into skipped runs that never get a runner. There's deliberately no
+# concurrency group, since one of those skipped runs could then cancel a real request that's waiting.
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: start e2e-cloud
+    # startsWith ignores case and doesn't care what follows, so the first step checks the command exactly
+    if: >-
+      ${{ github.event.issue.pull_request && github.repository == 'cloudnativelabs/kube-router' &&
+      startsWith(github.event.comment.body, '/e2e-cloud') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      pull-requests: write
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.issue.number }}
+    steps:
+    # Anyone can comment, so we only log a refusal, since replying would let anyone make the bot comment, and failing
+    # would put a red X on master's latest commit, which is the one issue_comment runs are attached to
+    - name: Check the commenter and the command
+      id: command
+      env:
+        COMMENTER: ${{ github.event.comment.user.login }}
+        BODY: ${{ github.event.comment.body }}
+      run: |
+        permission="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${COMMENTER}/permission" --jq .permission)"
+        if [[ "${permission}" != admin && "${permission}" != write ]]; then
+          echo "::notice::Ignoring /e2e-cloud from ${COMMENTER}, who has ${permission} access rather than write"
+          exit 0
+        fi
+        # Only the first line counts, and the web UI ends a comment's lines with \r\n
+        line="${BODY%%$'\n'*}"
+        read -r command backends extra <<< "${line%$'\r'}"
+        backends="${backends:-both}"
+        if [[ "${command}" != /e2e-cloud || ! "${backends}" =~ ^(both|iptables|nftables)$ || -n "${extra}" ]]; then
+          usage="To start e2e-cloud, make the comment's first line \`/e2e-cloud\` to test both backends, or"
+          usage+=" \`/e2e-cloud iptables\` or \`/e2e-cloud nftables\` to test just one."
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --silent -f body="${usage}"
+          exit 0
+        fi
+        echo "backends=${backends}" >> "${GITHUB_OUTPUT}"
+
+    # The head commit as of the comment, rather than pull/<number>/head, which ci-e2e-cloud.yml would only resolve once
+    # it got past any run ahead of it, and the reply names the commit, so that whoever asked can check it's the one they
+    # reviewed
+    - name: Start ci-e2e-cloud on the pull request's head commit
+      if: ${{ steps.command.outputs.backends != '' }}
+      env:
+        BACKENDS: ${{ steps.command.outputs.backends }}
+      run: |
+        sha="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq .head.sha)"
+        [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "PR #${PR}'s head commit came back as '${sha}'" >&2; exit 1; }
+        url="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci-e2e-cloud.yml/dispatches" -f ref=master \
+          -f "inputs[git_ref]=${sha}" -f "inputs[backends]=${BACKENDS}" -f "inputs[pr]=${PR}" \
+          -F return_run_details=true --jq .html_url)"
+        url="${url:-${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/ci-e2e-cloud.yml}"
+        echo "Started ${url} on ${sha}"
+        reply="Started [e2e-cloud](${url}) (${BACKENDS}) on ${sha}. If another run is going, this one waits for it,"
+        reply+=" and GitHub cancels this one if another gets queued behind it while it waits."
+        gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --silent -f body="${reply}"

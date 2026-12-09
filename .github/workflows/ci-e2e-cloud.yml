@@ -3,10 +3,16 @@
 # https://d17ytqjn3lbc16.cloudfront.net.
 # hack/e2e-cloud.sh does the work, so a maintainer can run the same phases from their own machine.
 name: ci-e2e-cloud
+# Every run would otherwise just be called ci-e2e-cloud, and the ones /e2e-cloud starts all show github-actions[bot] as
+# who started them, so we name each one after what it tests
+run-name: >-
+  ${{ format('{0} ({1})', inputs.pr && format('PR #{0}', inputs.pr) || inputs.git_ref || 'master',
+  inputs.backends || 'both') }}
 
-# Weekly, plus manual runs. A scheduled run has no inputs, so it's the same as a dispatch that leaves every input at its
-# default. The jobs that hold AWS credentials use the aws-integration environment, so this workflow must never run on
-# pull_request or pull_request_target, which would hand those credentials to fork code.
+# Weekly, plus dispatches, both by hand and from ci-e2e-cloud-comment.yml. A scheduled run has no inputs, so it's the
+# same as a dispatch that leaves every input at its default. The jobs that hold AWS credentials use the aws-integration
+# environment, so this workflow must never run on pull_request or pull_request_target, which would hand those
+# credentials to fork code.
 on:
   schedule:
   # 00:30 CST (01:30 CDT) Saturday, so that the results are there by Saturday morning in the US
@@ -36,6 +42,10 @@ on:
         default: both
       skip_extra:
         description: More specs to skip, a regex added to hack/e2e-cloud/skips.txt's with a |
+        type: string
+        default: ""
+      pr:
+        description: The pull request git_ref comes from, which only goes in the run's name (/e2e-cloud fills it in)
         type: string
         default: ""
 
