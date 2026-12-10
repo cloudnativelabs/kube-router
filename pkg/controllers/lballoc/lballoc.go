@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	v1core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -439,24 +441,56 @@ func (lbc *LoadBalancerController) updateService(svc *v1core.Service, ips ...net
 		panic("corev1")
 	}
 	svcClient := lbc.clientset.CoreV1().Services(svc.Namespace)
+	var unused []net.IP
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		curSvc, err := svcClient.Get(context.TODO(), svc.Name, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
+		// The same service can be queued again before the informer sees an earlier status update for it, so only
+		// assign an address for a family it doesn't have yet. Otherwise one service would hold several addresses.
+		have4, have6 := getCurrentIngressFamilies(curSvc)
+		unused = unused[:0]
+		added := false
 		for _, ip := range ips {
 			if ip == nil {
 				continue
 			}
+			if isV4 := ip.To4() != nil; (isV4 && have4) || (!isV4 && have6) {
+				unused = append(unused, ip)
+				continue
+			}
 			appendIngressIP(curSvc, ip)
+			added = true
+		}
+		if !added {
+			return nil
 		}
 		_, err = svcClient.UpdateStatus(context.TODO(), curSvc, metav1.UpdateOptions{})
 		return err
 	})
 	if err != nil {
-		lbc.releaseIPs(ips...)
+		// Keep the reservation when the update may have been saved anyway; it is dropped once the lister shows the
+		// address, or when it expires.
+		if statusWriteRejected(err) {
+			lbc.releaseIPs(ips...)
+		}
 		klog.Errorf("unable to update %s in %s: %s", svc.Name, svc.Namespace, err)
+		return
 	}
+	lbc.releaseIPs(unused...)
+}
+
+// statusWriteRejected tells whether a failed service status update is known not to have been saved: the API server
+// answered with a client error. After a dropped connection, a timeout or a server error, the update may still have been
+// saved.
+func statusWriteRejected(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	code := status.Status().Code
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout
 }
 
 func (lbc *LoadBalancerController) allocateService(svc *v1core.Service) error {
