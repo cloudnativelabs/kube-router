@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"reflect"
 	"sync"
@@ -3321,4 +3322,43 @@ func TestAtomicBoolFieldsNoConcurrentDataRace(t *testing.T) {
 	})
 
 	wg.Wait()
+}
+
+func Test_receivedUnicastPaths(t *testing.T) {
+	peer := netip.MustParseAddr("10.0.0.2")
+	peerV6 := netip.MustParseAddr("fd00::2")
+	fromPeer := &apiutil.Path{Family: bgppkt.RF_IPv4_UC, PeerAddress: peer}
+	fromPeerV6 := &apiutil.Path{Family: bgppkt.RF_IPv6_UC, PeerAddress: peerV6}
+	local := &apiutil.Path{Family: bgppkt.RF_IPv4_UC} // locally originated: no peer address
+	vpn := &apiutil.Path{Family: bgppkt.RF_IPv4_VPN, PeerAddress: peer}
+	multicast := &apiutil.Path{Family: bgppkt.RF_IPv4_MC, PeerAddress: peer}
+
+	tests := []struct {
+		name  string
+		paths []*apiutil.Path
+		want  []*apiutil.Path
+	}{
+		{
+			name:  "paths after one without a peer address are still processed",
+			paths: []*apiutil.Path{local, fromPeer, fromPeerV6},
+			want:  []*apiutil.Path{fromPeer, fromPeerV6},
+		},
+		{
+			name:  "only IPv4 and IPv6 unicast paths are kept",
+			paths: []*apiutil.Path{vpn, fromPeer, multicast, fromPeerV6},
+			want:  []*apiutil.Path{fromPeer, fromPeerV6},
+		},
+		{
+			name:  "no paths",
+			paths: nil,
+			want:  []*apiutil.Path{},
+		},
+	}
+
+	nrc := &NetworkRoutingController{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, nrc.receivedUnicastPaths(tt.paths))
+		})
+	}
 }

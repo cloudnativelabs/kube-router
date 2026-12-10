@@ -542,26 +542,10 @@ func (nrc *NetworkRoutingController) watchBgpUpdates() {
 	// v4 API uses structured callbacks instead of response handling
 	err := nrc.bgpServer.WatchEvent(context.Background(), gobgp.WatchEventMessageCallbacks{
 		OnBestPath: func(paths []*apiutil.Path, _ time.Time) {
-			for _, path := range paths {
-				// Check if this is an IPv4 or IPv6 unicast path
-				// NOTE: Prior to the v3 migration (Dec 2021), the GoBGP v2 API filtered routes to only
-				// IPv4 UNICAST at the API level. During the v3 migration, a manual filter was added but
-				// incorrectly used OR instead of AND, allowing any UNICAST route regardless of AFI or any
-				// IPv4/IPv6 route regardless of SAFI. This has been corrected here to match the original
-				// intent: only accept IPv4 or IPv6 routes that are UNICAST.
-				family := path.Family
-				if (family.Afi() == bgppkt.AFI_IP || family.Afi() == bgppkt.AFI_IP6) && family.Safi() == bgppkt.SAFI_UNICAST {
-					if nrc.MetricsEnabled {
-						metrics.ControllerBGPadvertisementsReceived.Inc()
-					}
-					// Check if path has a valid peer address
-					if !path.PeerAddress.IsValid() {
-						return
-					}
-					klog.V(2).Infof("Processing bgp route advertisement from peer: %s", path.PeerAddress.String())
-					if err := nrc.injectRoute(path); err != nil {
-						klog.Errorf("failed to inject routes due to: %v", err)
-					}
+			for _, path := range nrc.receivedUnicastPaths(paths) {
+				klog.V(2).Infof("Processing bgp route advertisement from peer: %s", path.PeerAddress.String())
+				if err := nrc.injectRoute(path); err != nil {
+					klog.Errorf("failed to inject routes due to: %v", err)
 				}
 			}
 		},
@@ -569,6 +553,31 @@ func (nrc *NetworkRoutingController) watchBgpUpdates() {
 	if err != nil {
 		klog.Errorf("failed to register monitor global routing table callback due to: %v", err)
 	}
+}
+
+// receivedUnicastPaths returns the IPv4 and IPv6 unicast paths in a best path event that were learned from a peer.
+// A path without a valid peer address is skipped on its own; the rest of the event is still processed.
+func (nrc *NetworkRoutingController) receivedUnicastPaths(paths []*apiutil.Path) []*apiutil.Path {
+	received := make([]*apiutil.Path, 0, len(paths))
+	for _, path := range paths {
+		// NOTE: Prior to the v3 migration (Dec 2021), the GoBGP v2 API filtered routes to only
+		// IPv4 UNICAST at the API level. During the v3 migration, a manual filter was added but
+		// incorrectly used OR instead of AND, allowing any UNICAST route regardless of AFI or any
+		// IPv4/IPv6 route regardless of SAFI. This has been corrected here to match the original
+		// intent: only accept IPv4 or IPv6 routes that are UNICAST.
+		family := path.Family
+		if (family.Afi() != bgppkt.AFI_IP && family.Afi() != bgppkt.AFI_IP6) || family.Safi() != bgppkt.SAFI_UNICAST {
+			continue
+		}
+		if nrc.MetricsEnabled {
+			metrics.ControllerBGPadvertisementsReceived.Inc()
+		}
+		if !path.PeerAddress.IsValid() {
+			continue
+		}
+		received = append(received, path)
+	}
+	return received
 }
 
 // advertiseCIDRs advertises a list of CIDR prefixes using the given next-hop address
