@@ -11,6 +11,7 @@ import (
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	v1core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 )
@@ -795,5 +796,96 @@ func TestNewLoadBalancerController(t *testing.T) {
 	})
 	if validatorErr == nil {
 		t.Fatal("expected validator to fail with IPv6 disabled, but it succeeded")
+	}
+}
+
+// TestAllocateServiceBurstGetsDistinctIPs covers services allocated back to back before the service lister has seen
+// the status updates of the earlier ones, as happens when the leader walks all services. Each must get its own
+// address.
+func TestAllocateServiceBurstGetsDistinctIPs(t *testing.T) {
+	const burst = 3
+	clientset := fake.NewSimpleClientset()
+	svcs := make([]v1core.Service, burst)
+	for i := range svcs {
+		svcs[i] = makeTestService()
+		svcs[i].Name = testName + string(rune('a'+i))
+		svcs[i].Spec.IPFamilies = []v1core.IPFamily{v1core.IPv4Protocol}
+		if _, err := clientset.CoreV1().Services(svcs[i].Namespace).Create(context.Background(), &svcs[i],
+			metav1.CreateOptions{}); err != nil {
+			t.Fatalf("failed to create service: %v", err)
+		}
+	}
+
+	ir4, ir6 := makeIPRanges("10.0.0.0/29")
+	lbc := &LoadBalancerController{
+		clientset:  clientset,
+		unitTestWG: &sync.WaitGroup{},
+		ipv4Ranges: ir4,
+		ipv6Ranges: ir6,
+		// The lister never sees the status updates, like an informer that has not caught up yet.
+		svcLister: newMockIndexer(),
+	}
+
+	for i := range svcs {
+		if err := lbc.allocateService(&svcs[i]); err != nil {
+			t.Fatalf("failed to allocate service %s: %v", svcs[i].Name, err)
+		}
+	}
+	lbc.unitTestWG.Wait()
+
+	seen := make(map[string]string, burst)
+	for _, svc := range svcs {
+		got, err := clientset.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name,
+			metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get service: %v", err)
+		}
+		if len(got.Status.LoadBalancer.Ingress) != 1 {
+			t.Fatalf("expected 1 ingress IP for %s, got %v", svc.Name, got.Status.LoadBalancer.Ingress)
+		}
+		ip := got.Status.LoadBalancer.Ingress[0].IP
+		if other, dup := seen[ip]; dup {
+			t.Fatalf("services %s and %s were both given %s", other, svc.Name, ip)
+		}
+		seen[ip] = svc.Name
+	}
+}
+
+func TestPendingIPs(t *testing.T) {
+	lbc := &LoadBalancerController{}
+	a, b, c := net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), net.ParseIP("fd00::3")
+
+	if got := lbc.pendingIPs(); got != nil {
+		t.Fatalf("expected no pending IPs, got %v", got)
+	}
+
+	lbc.reserveIPs(a, b, c, nil)
+	lbc.pending[c.String()] = time.Now().Add(-2 * pendingAllocationTTL)
+
+	// a now shows up in the lister, c has expired, so only b is still pending.
+	got := lbc.pendingIPs([]net.IP{a})
+	if len(got) != 1 || !got[0].Equal(b) {
+		t.Fatalf("expected only %s pending, got %v", b, got)
+	}
+	if len(lbc.pending) != 1 {
+		t.Fatalf("expected the shown and expired reservations to be dropped, got %v", lbc.pending)
+	}
+
+	lbc.releaseIPs(b, nil)
+	if got := lbc.pendingIPs(); got != nil {
+		t.Fatalf("expected no pending IPs after release, got %v", got)
+	}
+}
+
+func TestUpdateServiceFailureReleasesIPs(t *testing.T) {
+	lbc := &LoadBalancerController{clientset: fake.NewSimpleClientset()}
+	ip := net.ParseIP("10.0.0.1")
+	lbc.reserveIPs(ip)
+
+	svc := makeTestService() // not created in the clientset, so the update fails
+	lbc.updateService(&svc, ip)
+
+	if got := lbc.pendingIPs(); got != nil {
+		t.Fatalf("expected the reservation to be released after a failed update, got %v", got)
 	}
 }
