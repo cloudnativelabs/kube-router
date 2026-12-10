@@ -572,8 +572,11 @@ func (nrc *NetworkRoutingController) nodeHasEndpointsForService(svc *v1core.Serv
 		return false, err
 	}
 
+	// A service without EndpointSlices (one without a selector, or one so new the controller hasn't created its
+	// slices yet) has no endpoints at all, so none on this node. This is not an error: returning one made getVIPs
+	// fail for every service, which stopped all VIP advertisement.
 	if len(slices) == 0 {
-		return false, fmt.Errorf("endpoint slice resource doesn't exist for service: %q", svc.Name)
+		return false, nil
 	}
 
 	for _, slice := range slices {

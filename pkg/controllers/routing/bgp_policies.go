@@ -165,6 +165,13 @@ func (nrc *NetworkRoutingController) addPodCidrDefinedSet() error {
 
 // create a defined set to represent all the advertisable IP associated with the services
 func (nrc *NetworkRoutingController) addServiceVIPsDefinedSet() error {
+	// Without the list of VIPs, the desired sets below would come out empty and every VIP prefix would be deleted
+	// from them, so leave the sets as they are.
+	advIps, _, err := nrc.getVIPs()
+	if err != nil {
+		return fmt.Errorf("failed to get service VIPs: %w", err)
+	}
+
 	for setName, cidrMask := range map[string]uint32{
 		serviceVIPsSet:   maxIPv4MaskSize,
 		serviceVIPsSetV6: maxIPv6MaskSize,
@@ -175,7 +182,6 @@ func (nrc *NetworkRoutingController) addServiceVIPsDefinedSet() error {
 		}
 
 		advIPPrefixList := make([]*gobgpapi.Prefix, 0)
-		advIps, _, _ := nrc.getVIPs()
 		for _, ipStr := range advIps {
 			ip := net.ParseIP(ipStr)
 			if ip == nil {
