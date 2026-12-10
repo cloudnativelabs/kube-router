@@ -27,41 +27,32 @@ const (
 // default drops any packets originating or destination to a VM with IP other than that of VM's ip. This check needs to
 // be disabled so that cross node pod-to-pod traffic can be sent and received by a VM.
 func (nrc *NetworkRoutingController) disableSourceDestinationCheck() {
-	nodes := nrc.nodeLister.List()
+	instanceIDs := awsInstanceIDs(nrc.nodeLister.List())
+	if len(instanceIDs) == 0 {
+		return
+	}
 
-	for _, obj := range nodes {
-		node := obj.(*v1core.Node)
-		if node.Spec.ProviderID == "" || !strings.HasPrefix(node.Spec.ProviderID, "aws") {
-			return
-		}
-		providerID := strings.Replace(node.Spec.ProviderID, "///", "//", 1)
-		URL, err := url.Parse(providerID)
-		if err != nil {
-			klog.Errorf("failed to parse URL for providerID %s: %v", providerID, err)
-			return
-		}
-		instanceID := URL.Path
-		instanceID = strings.Trim(instanceID, "/")
+	// First, get the region from IMDS. This must be done before loading the full config because when using IRSA
+	// (IAM Roles for Service Accounts), the STS client needs a region configured before it can assume the role to
+	// get credentials.
+	imdsClient := imds.New(imds.Options{})
+	region, err := imdsClient.GetRegion(context.TODO(), &imds.GetRegionInput{})
+	if err != nil {
+		klog.Errorf("failed to get region from IMDS: %v", err)
+		return
+	}
 
-		// First, get the region from IMDS. This must be done before loading the full config because when using IRSA
-		// (IAM Roles for Service Accounts), the STS client needs a region configured before it can assume the role to
-		// get credentials.
-		imdsClient := imds.New(imds.Options{})
-		region, err := imdsClient.GetRegion(context.TODO(), &imds.GetRegionInput{})
-		if err != nil {
-			klog.Errorf("failed to get region from IMDS: %v", err)
-			return
-		}
+	// Now load the full AWS config with the region already set
+	cfg, err := config.LoadDefaultConfig(context.TODO(),
+		config.WithRegion(region.Region),
+		config.WithRetryMaxAttempts(awsMaxRetries))
+	if err != nil {
+		klog.Errorf("failed to load AWS config: %v", err)
+		return
+	}
+	ec2Client := ec2.NewFromConfig(cfg)
 
-		// Now load the full AWS config with the region already set
-		cfg, err := config.LoadDefaultConfig(context.TODO(),
-			config.WithRegion(region.Region),
-			config.WithRetryMaxAttempts(awsMaxRetries))
-		if err != nil {
-			klog.Errorf("failed to load AWS config: %v", err)
-			return
-		}
-		ec2Client := ec2.NewFromConfig(cfg)
+	for _, instanceID := range instanceIDs {
 		_, err = ec2Client.ModifyInstanceAttribute(context.TODO(),
 			&ec2.ModifyInstanceAttributeInput{
 				InstanceId: aws.String(instanceID),
@@ -88,4 +79,24 @@ func (nrc *NetworkRoutingController) disableSourceDestinationCheck() {
 		// to prevent EC2 rejecting API call due to API throttling give a delay between the calls
 		time.Sleep(awsThrottlingRequestDelay)
 	}
+}
+
+// awsInstanceIDs returns the EC2 instance IDs of the nodes that run on AWS. Nodes on other providers, and nodes whose
+// provider ID can not be parsed, are skipped without affecting the others.
+func awsInstanceIDs(nodes []any) []string {
+	instanceIDs := make([]string, 0, len(nodes))
+	for _, obj := range nodes {
+		node, ok := obj.(*v1core.Node)
+		if !ok || !strings.HasPrefix(node.Spec.ProviderID, "aws") {
+			continue
+		}
+		providerID := strings.Replace(node.Spec.ProviderID, "///", "//", 1)
+		URL, err := url.Parse(providerID)
+		if err != nil {
+			klog.Errorf("failed to parse URL for providerID %s: %v", providerID, err)
+			continue
+		}
+		instanceIDs = append(instanceIDs, strings.Trim(URL.Path, "/"))
+	}
+	return instanceIDs
 }
