@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	v1core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -49,7 +51,18 @@ type LoadBalancerController struct {
 	isDefault    bool
 	syncPeriod   time.Duration
 	unitTestWG   *sync.WaitGroup
+
+	// pending holds addresses that were handed out but that the service lister may not show yet: the status update
+	// runs asynchronously and the informer only sees it afterwards. Without it, the next service in a burst would be
+	// given the same address. Entries are dropped once the lister shows the address, when the update fails, or after
+	// pendingAllocationTTL.
+	pendingMu sync.Mutex
+	pending   map[string]time.Time
 }
+
+// pendingAllocationTTL bounds how long an address stays reserved without showing up in the service lister, so that a
+// reservation can not leak if the service is deleted before the informer sees its status update.
+const pendingAllocationTTL = 2 * time.Minute
 
 func getNamespace() (namespace string, err error) {
 	ns := os.Getenv("POD_NAMESPACE")
@@ -341,7 +354,70 @@ func (lbc *LoadBalancerController) getAllocatedIPs() ([]net.IP, []net.IP) {
 		allocated4 = append(allocated4, ips4...)
 		allocated6 = append(allocated6, ips6...)
 	}
+
+	for _, ip := range lbc.pendingIPs(allocated4, allocated6) {
+		if ip.To4() != nil {
+			allocated4 = append(allocated4, ip)
+		} else {
+			allocated6 = append(allocated6, ip)
+		}
+	}
 	return allocated4, allocated6
+}
+
+// pendingIPs returns the reserved addresses the lister does not show yet, and forgets reservations that the lister
+// already shows or that have expired.
+func (lbc *LoadBalancerController) pendingIPs(listed ...[]net.IP) []net.IP {
+	lbc.pendingMu.Lock()
+	defer lbc.pendingMu.Unlock()
+
+	if len(lbc.pending) == 0 {
+		return nil
+	}
+	for _, ips := range listed {
+		for _, ip := range ips {
+			delete(lbc.pending, ip.String())
+		}
+	}
+
+	now := time.Now()
+	ips := make([]net.IP, 0, len(lbc.pending))
+	for ip, reserved := range lbc.pending {
+		if now.Sub(reserved) > pendingAllocationTTL {
+			delete(lbc.pending, ip)
+			continue
+		}
+		ips = append(ips, net.ParseIP(ip))
+	}
+	return ips
+}
+
+// reserveIPs marks addresses as handed out until the service lister shows them.
+func (lbc *LoadBalancerController) reserveIPs(ips ...net.IP) {
+	lbc.pendingMu.Lock()
+	defer lbc.pendingMu.Unlock()
+
+	if lbc.pending == nil {
+		lbc.pending = make(map[string]time.Time)
+	}
+	now := time.Now()
+	for _, ip := range ips {
+		if ip != nil {
+			lbc.pending[ip.String()] = now
+		}
+	}
+}
+
+// releaseIPs drops reservations for addresses that were not assigned after all.
+func (lbc *LoadBalancerController) releaseIPs(ips ...net.IP) {
+	lbc.pendingMu.Lock()
+	defer lbc.pendingMu.Unlock()
+
+	for _, ip := range ips {
+		if ip != nil {
+			delete(lbc.pending, ip.String())
+		}
+	}
 }
 
 func appendIngressIP(svc *v1core.Service, ip net.IP) {
@@ -365,23 +441,56 @@ func (lbc *LoadBalancerController) updateService(svc *v1core.Service, ips ...net
 		panic("corev1")
 	}
 	svcClient := lbc.clientset.CoreV1().Services(svc.Namespace)
+	var unused []net.IP
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		curSvc, err := svcClient.Get(context.TODO(), svc.Name, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
+		// The same service can be queued again before the informer sees an earlier status update for it, so only
+		// assign an address for a family it doesn't have yet. Otherwise one service would hold several addresses.
+		have4, have6 := getCurrentIngressFamilies(curSvc)
+		unused = unused[:0]
+		added := false
 		for _, ip := range ips {
 			if ip == nil {
 				continue
 			}
+			if isV4 := ip.To4() != nil; (isV4 && have4) || (!isV4 && have6) {
+				unused = append(unused, ip)
+				continue
+			}
 			appendIngressIP(curSvc, ip)
+			added = true
+		}
+		if !added {
+			return nil
 		}
 		_, err = svcClient.UpdateStatus(context.TODO(), curSvc, metav1.UpdateOptions{})
 		return err
 	})
 	if err != nil {
+		// Keep the reservation when the update may have been saved anyway; it is dropped once the lister shows the
+		// address, or when it expires.
+		if statusWriteRejected(err) {
+			lbc.releaseIPs(ips...)
+		}
 		klog.Errorf("unable to update %s in %s: %s", svc.Name, svc.Namespace, err)
+		return
 	}
+	lbc.releaseIPs(unused...)
+}
+
+// statusWriteRejected tells whether a failed service status update is known not to have been saved: the API server
+// answered with a client error. After a dropped connection, a timeout or a server error, the update may still have been
+// saved.
+func statusWriteRejected(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	code := status.Status().Code
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusRequestTimeout
 }
 
 func (lbc *LoadBalancerController) allocateService(svc *v1core.Service) error {
@@ -425,6 +534,7 @@ func (lbc *LoadBalancerController) allocateService(svc *v1core.Service) error {
 	if lbc.unitTestWG != nil {
 		lbc.unitTestWG.Add(1)
 	}
+	lbc.reserveIPs(ipv4, ipv6)
 	go lbc.updateService(svc, ipv4, ipv6)
 	return nil
 }
