@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"reflect"
@@ -19,6 +20,7 @@ import (
 	"github.com/ccoveille/go-safecast/v2"
 	"github.com/cloudnativelabs/kube-router/v2/internal/nlretry"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/healthcheck"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/k8s/indexers"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/metrics"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
@@ -796,19 +798,53 @@ func (nsc *NetworkServicesController) OnEndpointsUpdate(es *discoveryv1.Endpoint
 		return
 	}
 
-	// build new service and endpoints map to reflect the change
-	newServiceMap := nsc.buildServicesInfo()
-	newEndpointsMap := nsc.buildEndpointSliceInfo()
+	// Only the endpoints of this slice's Service can have changed, so rebuild just those: rebuilding every Service
+	// on every EndpointSlice event costs as much as all the endpoints in the cluster, many times over in a rollout
+	newEndpointsMap, changed, err := nsc.endpointsMapWithService(es.Namespace, svc.(*v1.Service).Name)
+	if err != nil {
+		klog.Errorf("failed to rebuild endpoints for EndpointSlice %s/%s: %v", es.Namespace, es.Name, err)
+		return
+	}
 
-	if !endpointsMapsEquivalent(newEndpointsMap, nsc.endpointsMap) {
+	if changed {
 		nsc.endpointsMap = newEndpointsMap
-		nsc.setServiceMap(newServiceMap)
 		klog.V(1).Infof("Syncing IPVS services sync for update to endpoint: %s/%s", es.Namespace, es.Name)
 		nsc.sync(synctypeIpvs)
 	} else {
 		klog.V(1).Infof("Skipping IPVS services sync on endpoint: %s/%s update as nothing changed",
 			es.Namespace, es.Name)
 	}
+}
+
+// endpointsMapWithService rebuilds the endpoints of one Service from its EndpointSlices. It returns the endpoints map
+// with that Service's entries replaced and whether they changed; when they didn't, it returns the current map. The
+// current map is never changed in place, because the last sync handed it to the NodePort health checks.
+func (nsc *NetworkServicesController) endpointsMapWithService(namespace, svcName string) (
+	endpointSliceInfoMap, bool, error) {
+	objs, err := nsc.epSliceLister.ByIndex(indexers.ServiceNameIndex, indexers.ServiceNameKey(namespace, svcName))
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to list the EndpointSlices of service %s/%s: %w", namespace, svcName, err)
+	}
+	svcEndpoints := make(endpointSliceInfoMap)
+	for _, obj := range objs {
+		nsc.addEndpointSliceInfo(svcEndpoints, obj.(*discoveryv1.EndpointSlice))
+	}
+
+	prefix := serviceIDPrefix(namespace, svcName)
+	oldSvcEndpoints := make(endpointSliceInfoMap)
+	newMap := make(endpointSliceInfoMap, len(nsc.endpointsMap)+len(svcEndpoints))
+	for svcID, endpoints := range nsc.endpointsMap {
+		if strings.HasPrefix(svcID, prefix) {
+			oldSvcEndpoints[svcID] = endpoints
+		} else {
+			newMap[svcID] = endpoints
+		}
+	}
+	if endpointsMapsEquivalent(oldSvcEndpoints, svcEndpoints) {
+		return nsc.endpointsMap, false, nil
+	}
+	maps.Copy(newMap, svcEndpoints)
+	return newMap, true, nil
 }
 
 // OnServiceUpdate handle change in service update from the API server
@@ -1839,6 +1875,12 @@ func generateServiceID(namespace, svcName, port string) string {
 	return namespace + "/" + svcName + "/" + port
 }
 
+// serviceIDPrefix returns the prefix that every service ID of a Service starts with. Namespaces and names can't contain
+// a slash, so it matches no other Service's IDs.
+func serviceIDPrefix(namespace, svcName string) string {
+	return generateServiceID(namespace, svcName, "")
+}
+
 // unique identifier for a load-balanced service (namespace + name + portname)
 func generateIPPortID(ip, protocol, port string) string {
 	return ip + "-" + protocol + "-" + port
@@ -1945,7 +1987,7 @@ func (nsc *NetworkServicesController) handleEndpointSliceAdd(obj any) {
 }
 
 func (nsc *NetworkServicesController) handleEndpointSliceUpdate(oldObj, newObj any) {
-	_, ok := oldObj.(*discoveryv1.EndpointSlice)
+	oldEndpoints, ok := oldObj.(*discoveryv1.EndpointSlice)
 	if !ok {
 		klog.Errorf("unexpected object type: %v", oldObj)
 		return
@@ -1956,6 +1998,14 @@ func (nsc *NetworkServicesController) handleEndpointSliceUpdate(oldObj, newObj a
 		return
 	}
 	nsc.OnEndpointsUpdate(newEndpoints)
+
+	// Each update rebuilds only the endpoints of the slice's Service, so a slice that moved to another Service must
+	// also be taken out of the one it belonged to
+	oldSvcName, _ := utils.ServiceNameforEndpointSlice(oldEndpoints)
+	newSvcName, _ := utils.ServiceNameforEndpointSlice(newEndpoints)
+	if oldSvcName != newSvcName {
+		nsc.OnEndpointsUpdate(oldEndpoints)
+	}
 }
 
 func (nsc *NetworkServicesController) handleEndpointSliceDelete(obj any) {
