@@ -25,6 +25,7 @@ import (
 	"k8s.io/klog/v2"
 
 	v1core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -127,6 +128,11 @@ func NewKubeRouterDefault(config *options.KubeRouterConfig) (*KubeRouter, error)
 			return nil, fmt.Errorf("unable to initialize inclusterconfig: %w", err)
 		}
 	}
+
+	// All resources kube-router watches are built-in types, so use protobuf: it is much cheaper to decode than JSON
+	// for the initial lists and the stream of watch events. JSON stays as a fallback.
+	clientconfig.ContentType = runtime.ContentTypeProtobuf
+	clientconfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
 
 	clientset, err := kubernetes.NewForConfig(clientconfig)
 	if err != nil {
