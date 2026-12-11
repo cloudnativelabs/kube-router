@@ -115,6 +115,61 @@ func TestTransformPodWithoutContainerStatuses(t *testing.T) {
 	assert.Empty(t, got.Spec.Containers)
 }
 
+func TestTransformNode(t *testing.T) {
+	node := &v1.Node{
+		ObjectMeta: testMeta(),
+		Spec: v1.NodeSpec{
+			PodCIDR:    "10.1.0.0/24",
+			PodCIDRs:   []string{"10.1.0.0/24", "fd00::/64"},
+			ProviderID: "aws:///us-east-1a/i-123",
+		},
+		Status: v1.NodeStatus{
+			Addresses:       []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.0.1"}},
+			Images:          []v1.ContainerImage{{Names: []string{"nginx"}}},
+			Conditions:      []v1.NodeCondition{{Type: v1.NodeReady}},
+			NodeInfo:        v1.NodeSystemInfo{KernelVersion: "6.1"},
+			VolumesInUse:    []v1.UniqueVolumeName{"vol"},
+			VolumesAttached: []v1.AttachedVolume{{Name: "vol"}},
+		},
+	}
+
+	out, err := Transform(node)
+	require.NoError(t, err)
+	got := out.(*v1.Node)
+
+	assert.Equal(t, map[string]string{"kube-router.io/service.dsr": "tunnel"}, got.Annotations)
+	assert.Equal(t, map[string]string{"app": "web"}, got.Labels)
+	assert.Nil(t, got.ManagedFields)
+	assert.Equal(t, "10.1.0.0/24", got.Spec.PodCIDR)
+	assert.Equal(t, []string{"10.1.0.0/24", "fd00::/64"}, got.Spec.PodCIDRs)
+	assert.Equal(t, "aws:///us-east-1a/i-123", got.Spec.ProviderID)
+	assert.Equal(t, []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.0.1"}}, got.Status.Addresses)
+	assert.Nil(t, got.Status.Images)
+	assert.Nil(t, got.Status.Conditions)
+	assert.Nil(t, got.Status.VolumesInUse)
+	assert.Nil(t, got.Status.VolumesAttached)
+	assert.Equal(t, v1.NodeSystemInfo{}, got.Status.NodeInfo)
+}
+
+func TestTransformNamespace(t *testing.T) {
+	ns := &v1.Namespace{
+		ObjectMeta: testMeta(),
+		Spec:       v1.NamespaceSpec{Finalizers: []v1.FinalizerName{v1.FinalizerKubernetes}},
+		Status:     v1.NamespaceStatus{Phase: v1.NamespaceActive},
+	}
+
+	out, err := Transform(ns)
+	require.NoError(t, err)
+	got := out.(*v1.Namespace)
+
+	assert.Equal(t, "obj", got.Name)
+	assert.Equal(t, map[string]string{"app": "web"}, got.Labels)
+	assert.Nil(t, got.Annotations)
+	assert.Nil(t, got.ManagedFields)
+	assert.Equal(t, v1.NamespaceSpec{}, got.Spec)
+	assert.Equal(t, v1.NamespaceStatus{}, got.Status)
+}
+
 func TestTransformKeepsSpecOfOtherTypes(t *testing.T) {
 	tests := []struct {
 		name string

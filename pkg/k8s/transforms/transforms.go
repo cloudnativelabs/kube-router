@@ -1,6 +1,6 @@
 // Package transforms trims objects before the shared informers cache them. Every kube-router instance watches
-// cluster-wide resources, so fields it never reads (managedFields, last-applied annotations, pod volumes, ...) would
-// otherwise be held in memory on every node.
+// cluster-wide resources, so fields it never reads (managedFields, last-applied annotations, pod volumes, node
+// images, ...) would otherwise be held in memory on every node.
 package transforms
 
 import (
@@ -23,6 +23,10 @@ func Transform(obj any) (any, error) {
 	switch o := obj.(type) {
 	case *v1.Pod:
 		return trimPod(o), nil
+	case *v1.Node:
+		trimNode(o)
+	case *v1.Namespace:
+		trimNamespace(o)
 	}
 	stripMeta(obj)
 	return obj, nil
@@ -75,4 +79,21 @@ func trimPod(pod *v1.Pod) *v1.Pod {
 	pod.Annotations = nil
 	pod.ManagedFields = nil
 	return pod
+}
+
+// trimNode drops node status fields that kube-router never reads. Images in particular are usually the largest part
+// of a Node object.
+func trimNode(node *v1.Node) {
+	node.Status.Images = nil
+	node.Status.Conditions = nil
+	node.Status.VolumesAttached = nil
+	node.Status.VolumesInUse = nil
+	node.Status.NodeInfo = v1.NodeSystemInfo{}
+}
+
+// trimNamespace keeps only metadata; the network policy controller matches namespaces by name and labels.
+func trimNamespace(ns *v1.Namespace) {
+	ns.Annotations = nil
+	ns.Spec = v1.NamespaceSpec{}
+	ns.Status = v1.NamespaceStatus{}
 }
