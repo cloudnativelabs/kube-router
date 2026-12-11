@@ -61,6 +61,37 @@ func (s *sharedInformers) Nodes() cache.SharedIndexInformer           { return s
 func (s *sharedInformers) Namespaces() cache.SharedIndexInformer      { return s.namespaces }
 func (s *sharedInformers) NetworkPolicies() cache.SharedIndexInformer { return s.networkPolicies }
 
+// newSharedInformers registers only the informers that the enabled controllers watch. The factory starts every
+// informer that was requested from it, so asking for one a controller does not use would list and watch (and cache)
+// that resource cluster-wide for nothing. Accessors for informers that were not registered return nil.
+func newSharedInformers(factory informers.SharedInformerFactory,
+	config *options.KubeRouterConfig) (*sharedInformers, error) {
+	s := &sharedInformers{}
+	if config.RunRouter || config.RunServiceProxy || config.RunLoadBalancer {
+		s.services = factory.Core().V1().Services().Informer()
+	}
+	if config.RunRouter || config.RunServiceProxy {
+		s.endpointSlices = factory.Discovery().V1().EndpointSlices().Informer()
+		err := s.endpointSlices.AddIndexers(map[string]cache.IndexFunc{
+			indexers.ServiceNameIndex: indexers.ServiceNameIndexFunc,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to add indexers to endpoint slice informer: %w", err)
+		}
+	}
+	if config.RunServiceProxy || config.RunFirewall {
+		s.pods = factory.Core().V1().Pods().Informer()
+	}
+	if config.RunRouter {
+		s.nodes = factory.Core().V1().Nodes().Informer()
+	}
+	if config.RunFirewall {
+		s.namespaces = factory.Core().V1().Namespaces().Informer()
+		s.networkPolicies = factory.Networking().V1().NetworkPolicies().Informer()
+	}
+	return s, nil
+}
+
 // NewKubeRouterDefault returns a KubeRouter object
 func NewKubeRouterDefault(config *options.KubeRouterConfig) (*KubeRouter, error) {
 
@@ -153,21 +184,9 @@ func (kr *KubeRouter) Run() error {
 
 	// Setup factory and informers
 	informerFactory := informers.NewSharedInformerFactory(kr.Client, 0)
-	krInformers := &sharedInformers{
-		services:        informerFactory.Core().V1().Services().Informer(),
-		endpointSlices:  informerFactory.Discovery().V1().EndpointSlices().Informer(),
-		pods:            informerFactory.Core().V1().Pods().Informer(),
-		nodes:           informerFactory.Core().V1().Nodes().Informer(),
-		namespaces:      informerFactory.Core().V1().Namespaces().Informer(),
-		networkPolicies: informerFactory.Networking().V1().NetworkPolicies().Informer(),
-	}
-
-	// Add custom indexers
-	err = krInformers.EndpointSlices().AddIndexers(map[string]cache.IndexFunc{
-		indexers.ServiceNameIndex: indexers.ServiceNameIndexFunc,
-	})
+	krInformers, err := newSharedInformers(informerFactory, kr.Config)
 	if err != nil {
-		return fmt.Errorf("failed to add indexers to endpoint slice informer: %w", err)
+		return err
 	}
 
 	informerFactory.Start(stopCh)
