@@ -1021,111 +1021,116 @@ func orderEndpointsForScheduler(endpoints []endpointSliceInfo, scheduler string)
 func (nsc *NetworkServicesController) buildEndpointSliceInfo() endpointSliceInfoMap {
 	endpointsMap := make(endpointSliceInfoMap)
 	for _, obj := range nsc.epSliceLister.List() {
-		var isIPv4, isIPv6 bool
-		es := obj.(*discoveryv1.EndpointSlice)
-		klog.V(2).Infof("Building endpoint info for EndpointSlice: %s/%s", es.Namespace, es.Name)
+		nsc.addEndpointSliceInfo(endpointsMap, obj.(*discoveryv1.EndpointSlice))
+	}
+	return endpointsMap
+}
 
-		if _, hasHeadless := es.Labels[headlessLabel]; hasHeadless {
-			klog.V(2).Infof("Skipping EndpointSlice %s/%s due to headless label being set",
-				es.Namespace, es.Name)
+// addEndpointSliceInfo adds the endpoints of one EndpointSlice to endpointsMap, keyed by the service ID of each port
+func (nsc *NetworkServicesController) addEndpointSliceInfo(endpointsMap endpointSliceInfoMap,
+	es *discoveryv1.EndpointSlice) {
+	var isIPv4, isIPv6 bool
+	klog.V(2).Infof("Building endpoint info for EndpointSlice: %s/%s", es.Namespace, es.Name)
+
+	if _, hasHeadless := es.Labels[headlessLabel]; hasHeadless {
+		klog.V(2).Infof("Skipping EndpointSlice %s/%s due to headless label being set",
+			es.Namespace, es.Name)
+		return
+	}
+
+	switch es.AddressType {
+	case discoveryv1.AddressTypeIPv4:
+		isIPv4 = true
+	case discoveryv1.AddressTypeIPv6:
+		isIPv6 = true
+	case discoveryv1.AddressTypeFQDN:
+		// At this point we don't handle FQDN type EndpointSlices, at some point in the future this might change
+		return
+	default:
+		// If at some point k8s adds more AddressTypes, we'd prefer to handle them manually to ensure consistent
+		// functionality within kube-router
+		return
+	}
+
+	// In order to properly link the endpoint with the service, we need the service's name
+	svcName, err := utils.ServiceNameforEndpointSlice(es)
+	if err != nil {
+		klog.Errorf("unable to lookup service from EndpointSlice, skipping: %v", err)
+		return
+	}
+
+	// Keep in mind that ports aren't embedded in Endpoints, but we do need to make an endpointSliceInfo and a svcID
+	// for each pair, so we consume them as an inter and outer loop. Actual structure of EndpointSlice looks like:
+	//
+	// metadata:
+	//	name: ...
+	//	namespace: ...
+	// endpoints:
+	// - addresses:
+	//   - 10.0.0.1
+	//   conditions:
+	//     ready: (true|false)
+	//   nodeName: foo
+	//   targetRef:
+	//     kind: Pod
+	//     name: bar
+	//   zone: z1
+	// ports:
+	//   - name: baz
+	//     port: 8080
+	//     protocol: TCP
+	//
+	for _, ep := range es.Endpoints {
+		// We should only look at endpoints that can receive traffic if we want to be compliant with the
+		// upstream expectations of a network provider
+		if !utils.EndpointCanReceiveTraffic(ep) {
+			klog.V(2).Infof("Endpoint (with addresses %s) is neither ready nor terminating and serving, skipping...",
+				ep.Addresses)
 			continue
 		}
 
-		switch es.AddressType {
-		case discoveryv1.AddressTypeIPv4:
-			isIPv4 = true
-		case discoveryv1.AddressTypeIPv6:
-			isIPv6 = true
-		case discoveryv1.AddressTypeFQDN:
-			// At this point we don't handle FQDN type EndpointSlices, at some point in the future this might change
-			continue
-		default:
-			// If at some point k8s adds more AddressTypes, we'd prefer to handle them manually to ensure consistent
-			// functionality within kube-router
-			continue
-		}
+		for _, port := range es.Ports {
+			var endpoints []endpointSliceInfo
+			var ok bool
 
-		// In order to properly link the endpoint with the service, we need the service's name
-		svcName, err := utils.ServiceNameforEndpointSlice(es)
-		if err != nil {
-			klog.Errorf("unable to lookup service from EndpointSlice, skipping: %v", err)
-			continue
-		}
+			// a nil port name is treated as an unnamed port, the same as the API server's defaulting
+			portName := ""
+			if port.Name != nil {
+				portName = *port.Name
+			}
 
-		// Keep in mind that ports aren't embedded in Endpoints, but we do need to make an endpointSliceInfo and a svcID
-		// for each pair, so we consume them as an inter and outer loop. Actual structure of EndpointSlice looks like:
-		//
-		// metadata:
-		//	name: ...
-		//	namespace: ...
-		// endpoints:
-		// - addresses:
-		//   - 10.0.0.1
-		//   conditions:
-		//     ready: (true|false)
-		//   nodeName: foo
-		//   targetRef:
-		//     kind: Pod
-		//     name: bar
-		//   zone: z1
-		// ports:
-		//   - name: baz
-		//     port: 8080
-		//     protocol: TCP
-		//
-		for _, ep := range es.Endpoints {
-			// We should only look at endpoints that can receive traffic if we want to be compliant with the
-			// upstream expectations of a network provider
-			if !utils.EndpointCanReceiveTraffic(ep) {
-				klog.V(2).Infof("Endpoint (with addresses %s) is neither ready nor terminating and serving, skipping...",
-					ep.Addresses)
+			// EndpointSlice ports may have a nil or out of range port number (e.g. slices used for other
+			// purposes), we can't build an IPVS destination without a valid one
+			if port.Port == nil || *port.Port < minPortNumber || *port.Port > maxPortNumber {
+				klog.V(2).Infof("EndpointSlice %s/%s has a port %s without a valid port number, skipping...",
+					es.Namespace, es.Name, portName)
 				continue
 			}
 
-			for _, port := range es.Ports {
-				var endpoints []endpointSliceInfo
-				var ok bool
+			svcID := generateServiceID(es.Namespace, svcName, portName)
 
-				// a nil port name is treated as an unnamed port, the same as the API server's defaulting
-				portName := ""
-				if port.Name != nil {
-					portName = *port.Name
-				}
-
-				// EndpointSlice ports may have a nil or out of range port number (e.g. slices used for other
-				// purposes), we can't build an IPVS destination without a valid one
-				if port.Port == nil || *port.Port < minPortNumber || *port.Port > maxPortNumber {
-					klog.V(2).Infof("EndpointSlice %s/%s has a port %s without a valid port number, skipping...",
-						es.Namespace, es.Name, portName)
-					continue
-				}
-
-				svcID := generateServiceID(es.Namespace, svcName, portName)
-
-				// we may have already started to populate endpoints for this service from another EndpointSlice, if so
-				// continue where we left off, otherwise create a new slice
-				if endpoints, ok = endpointsMap[svcID]; !ok {
-					endpoints = make([]endpointSliceInfo, 0)
-				}
-
-				for _, addr := range ep.Addresses {
-					isLocal := ep.NodeName != nil && *ep.NodeName == nsc.krNode.GetNodeName()
-					endpoints = append(endpoints, endpointSliceInfo{
-						ip:            addr,
-						port:          int(*port.Port),
-						isLocal:       isLocal,
-						isIPv4:        isIPv4,
-						isIPv6:        isIPv6,
-						isReady:       utils.EndpointIsReady(ep),
-						isServing:     utils.EndpointIsServing(ep),
-						isTerminating: utils.EndpointIsTerminating(ep),
-					})
-				}
-				endpointsMap[svcID] = endpoints
+			// we may have already started to populate endpoints for this service from another EndpointSlice, if so
+			// continue where we left off, otherwise create a new slice
+			if endpoints, ok = endpointsMap[svcID]; !ok {
+				endpoints = make([]endpointSliceInfo, 0)
 			}
+
+			for _, addr := range ep.Addresses {
+				isLocal := ep.NodeName != nil && *ep.NodeName == nsc.krNode.GetNodeName()
+				endpoints = append(endpoints, endpointSliceInfo{
+					ip:            addr,
+					port:          int(*port.Port),
+					isLocal:       isLocal,
+					isIPv4:        isIPv4,
+					isIPv6:        isIPv6,
+					isReady:       utils.EndpointIsReady(ep),
+					isServing:     utils.EndpointIsServing(ep),
+					isTerminating: utils.EndpointIsTerminating(ep),
+				})
+			}
+			endpointsMap[svcID] = endpoints
 		}
 	}
-	return endpointsMap
 }
 
 // Add an iptables rule to masquerade outbound IPVS traffic. IPVS nat requires that reverse path traffic
