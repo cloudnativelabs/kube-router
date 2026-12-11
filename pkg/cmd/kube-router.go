@@ -16,6 +16,7 @@ import (
 	"github.com/cloudnativelabs/kube-router/v2/pkg/controllers/routing"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/healthcheck"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/k8s/indexers"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/k8s/transforms"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/metrics"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
@@ -183,7 +184,8 @@ func (kr *KubeRouter) Run() error {
 	go hc.RunServer(stopCh, &wg)
 
 	// Setup factory and informers
-	informerFactory := informers.NewSharedInformerFactory(kr.Client, 0)
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(kr.Client, 0,
+		informers.WithTransform(transforms.Transform))
 	krInformers, err := newSharedInformers(informerFactory, kr.Config)
 	if err != nil {
 		return err

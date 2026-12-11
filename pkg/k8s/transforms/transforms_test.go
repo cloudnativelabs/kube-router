@@ -1,0 +1,109 @@
+package transforms
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	v1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/cache"
+)
+
+func testMeta() metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:            "obj",
+		Namespace:       "ns",
+		UID:             "uid-1",
+		ResourceVersion: "42",
+		Labels:          map[string]string{"app": "web"},
+		Annotations: map[string]string{
+			lastAppliedConfigAnnotation:  `{"big":"json"}`,
+			"kube-router.io/service.dsr": "tunnel",
+		},
+		ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
+	}
+}
+
+func TestTransformKeepsSpecOfOtherTypes(t *testing.T) {
+	tests := []struct {
+		name string
+		obj  any
+	}{
+		{
+			name: "service",
+			obj: &v1.Service{
+				ObjectMeta: testMeta(),
+				Spec: v1.ServiceSpec{
+					ClusterIP: "10.96.0.10",
+					Ports:     []v1.ServicePort{{Port: 53, TargetPort: intstr.FromInt32(53)}},
+				},
+				Status: v1.ServiceStatus{LoadBalancer: v1.LoadBalancerStatus{
+					Ingress: []v1.LoadBalancerIngress{{IP: "1.2.3.4"}},
+				}},
+			},
+		},
+		{
+			name: "endpointslice",
+			obj: &discoveryv1.EndpointSlice{
+				ObjectMeta: testMeta(),
+				Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{"10.1.0.5"}}},
+			},
+		},
+		{
+			name: "networkpolicy",
+			obj: &networkingv1.NetworkPolicy{
+				ObjectMeta: testMeta(),
+				Spec: networkingv1.NetworkPolicySpec{
+					PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := Transform(tt.obj)
+			require.NoError(t, err)
+
+			got, err := metaOf(out)
+			require.NoError(t, err)
+			assert.Nil(t, got.ManagedFields)
+			assert.Equal(t, map[string]string{"kube-router.io/service.dsr": "tunnel"}, got.Annotations)
+			assert.Equal(t, map[string]string{"app": "web"}, got.Labels)
+			assert.Same(t, tt.obj, out, "spec and status are kept as is")
+		})
+	}
+}
+
+func TestTransformDropsEmptiedAnnotations(t *testing.T) {
+	svc := &v1.Service{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{lastAppliedConfigAnnotation: "{}"},
+	}}
+	out, err := Transform(svc)
+	require.NoError(t, err)
+	assert.Nil(t, out.(*v1.Service).Annotations)
+}
+
+func TestTransformPassesThroughUnknownObjects(t *testing.T) {
+	tombstone := cache.DeletedFinalStateUnknown{Key: "ns/obj"}
+	out, err := Transform(tombstone)
+	require.NoError(t, err)
+	assert.Equal(t, tombstone, out)
+}
+
+func metaOf(obj any) (*metav1.ObjectMeta, error) {
+	switch o := obj.(type) {
+	case *v1.Service:
+		return &o.ObjectMeta, nil
+	case *discoveryv1.EndpointSlice:
+		return &o.ObjectMeta, nil
+	case *networkingv1.NetworkPolicy:
+		return &o.ObjectMeta, nil
+	}
+	return nil, assert.AnError
+}
