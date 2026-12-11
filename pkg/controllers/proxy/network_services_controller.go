@@ -126,6 +126,7 @@ const (
 type NetworkServicesController struct {
 	krNode              utils.NodeAware
 	syncPeriod          time.Duration
+	minSyncPeriod       time.Duration
 	mu                  sync.Mutex
 	serviceMap          atomic.Pointer[serviceInfoMap]
 	metricsServiceMap   atomic.Pointer[metricsServiceMap]
@@ -362,6 +363,8 @@ func (nsc *NetworkServicesController) Run(healthChan chan<- *healthcheck.Control
 		}
 	}
 
+	throttle := newSyncThrottle(nsc.minSyncPeriod)
+
 	// loop forever until notified to stop on stopCh
 	for {
 		select {
@@ -380,19 +383,34 @@ func (nsc *NetworkServicesController) Run(healthChan chan<- *healthcheck.Control
 			}
 
 		case perform := <-nsc.syncChan:
-			// requestedSync logs its own failures per sync flavor, so there's nothing to log here
-			_ = metrics.RunObservedSync(healthChan, healthcheck.NetworkServicesController, func() error {
-				return nsc.requestedSync(perform)
-			})
+			if throttle.request(perform, time.Now()) {
+				nsc.runRequestedSync(healthChan, throttle)
+			} else {
+				klog.V(2).Info("Delaying requested sync to apply changes together")
+			}
+
+		case <-throttle.due:
+			nsc.runRequestedSync(healthChan, throttle)
 
 		case <-t.C:
 			klog.V(1).Info("Performing periodic sync of ipvs services")
+			throttle.fullSyncStarted(time.Now())
 			err := metrics.RunObservedSync(healthChan, healthcheck.NetworkServicesController, nsc.doSync)
 			if err != nil {
 				klog.Errorf("error during periodic ipvs sync in network service controller. Error: %v", err)
 			}
 		}
 	}
+}
+
+// runRequestedSync runs the sync that the throttle has pending
+func (nsc *NetworkServicesController) runRequestedSync(healthChan chan<- *healthcheck.ControllerHeartbeat,
+	throttle *syncThrottle) {
+	perform := throttle.take(time.Now())
+	// requestedSync logs its own failures per sync flavor, so there's nothing to log here
+	_ = metrics.RunObservedSync(healthChan, healthcheck.NetworkServicesController, func() error {
+		return nsc.requestedSync(perform)
+	})
 }
 
 // requestedSync runs the sync flavor asked for on syncChan and returns the joined outcome
@@ -2144,6 +2162,7 @@ func NewNetworkServicesController(clientset kubernetes.Interface,
 	}
 
 	nsc.syncPeriod = config.IpvsSyncPeriod
+	nsc.minSyncPeriod = config.IpvsMinSyncPeriod
 	nsc.syncChan = make(chan int, 2)
 	nsc.gracefulPeriod = config.IpvsGracefulPeriod
 	nsc.gracefulTermination = config.IpvsGracefulTermination
