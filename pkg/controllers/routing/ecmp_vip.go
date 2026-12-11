@@ -563,10 +563,7 @@ func isEndpointSliceForLeaderElection(ep *discoveryv1.EndpointSlice) bool {
 // return true if any endpoint that can receive traffic has a NodeName matching the node name of the route
 // controller
 func (nrc *NetworkRoutingController) nodeHasEndpointsForService(svc *v1core.Service) (bool, error) {
-	// 1. Construct the lookup key from the Service object.
-	// This key must match the format produced by ServiceNameIndexFunc (see k8s/indexers/endpointslices.go)
-	key := fmt.Sprintf("%s/%s", svc.Namespace, svc.Name)
-
+	key := indexers.ServiceNameKey(svc.Namespace, svc.Name)
 	slices, err := nrc.epSliceLister.ByIndex(indexers.ServiceNameIndex, key)
 	if err != nil {
 		return false, err
