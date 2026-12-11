@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/moby/ipvs"
@@ -262,4 +263,28 @@ func TestDoSyncReportsSuccess(t *testing.T) {
 		[]string{"172.20.1.1"}, []string{})
 
 	assert.NoError(t, nsc.doSync())
+}
+
+func TestInitialSyncMarksReadyUnderLock(t *testing.T) {
+	_, mock, nsc := setupTestControllerWithEndpoints(t, newSyncReportingService(t),
+		[]string{"172.20.1.1"}, []string{})
+	require.False(t, nsc.readyForUpdates)
+
+	// An event handler waiting for the lock while the initial sync runs must find the controller ready
+	readyWhenUnlocked := make(chan bool, 1)
+	var startHandler sync.Once
+	mock.ipvsGetServicesFunc = func() ([]*ipvs.Service, error) {
+		// the sync lists IPVS services in several steps, but one waiting handler is enough
+		startHandler.Do(func() {
+			go func() {
+				nsc.mu.Lock()
+				defer nsc.mu.Unlock()
+				readyWhenUnlocked <- nsc.readyForUpdates
+			}()
+		})
+		return nil, errInjected
+	}
+
+	assert.Error(t, nsc.initialSync(), "a failed initial sync still leaves the controller ready")
+	assert.True(t, <-readyWhenUnlocked)
 }
