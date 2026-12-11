@@ -29,6 +29,92 @@ func testMeta() metav1.ObjectMeta {
 	}
 }
 
+func TestTransformPod(t *testing.T) {
+	grace := int64(30)
+	pod := &v1.Pod{
+		ObjectMeta: testMeta(),
+		Spec: v1.PodSpec{
+			NodeName:                      "node-1",
+			HostNetwork:                   true,
+			TerminationGracePeriodSeconds: &grace,
+			Containers: []v1.Container{{
+				Name:  "web",
+				Image: "nginx",
+				Env:   []v1.EnvVar{{Name: "A", Value: "B"}},
+				Ports: []v1.ContainerPort{{Name: "http", ContainerPort: 80, Protocol: v1.ProtocolTCP}},
+			}},
+			InitContainers: []v1.Container{{Name: "init"}},
+			Volumes:        []v1.Volume{{Name: "data"}},
+			Tolerations:    []v1.Toleration{{Key: "k"}},
+		},
+		Status: v1.PodStatus{
+			Phase:      v1.PodRunning,
+			HostIP:     "10.0.0.1",
+			HostIPs:    []v1.HostIP{{IP: "10.0.0.1"}},
+			PodIP:      "10.1.0.5",
+			PodIPs:     []v1.PodIP{{IP: "10.1.0.5"}, {IP: "fd00::5"}},
+			Conditions: []v1.PodCondition{{Type: v1.PodReady}},
+			ContainerStatuses: []v1.ContainerStatus{{
+				Name:        "web",
+				ContainerID: "containerd://abc",
+				Image:       "nginx",
+			}},
+		},
+	}
+
+	out, err := Transform(pod)
+	require.NoError(t, err)
+	got, ok := out.(*v1.Pod)
+	require.True(t, ok)
+
+	t.Run("keeps fields controllers read", func(t *testing.T) {
+		assert.Equal(t, "obj", got.Name)
+		assert.Equal(t, "ns", got.Namespace)
+		assert.Equal(t, "42", got.ResourceVersion)
+		assert.Equal(t, map[string]string{"app": "web"}, got.Labels)
+		assert.True(t, got.Spec.HostNetwork)
+		assert.Equal(t, "node-1", got.Spec.NodeName)
+		require.NotNil(t, got.Spec.TerminationGracePeriodSeconds)
+		assert.Equal(t, int64(30), *got.Spec.TerminationGracePeriodSeconds)
+		require.Len(t, got.Spec.Containers, 1)
+		assert.Equal(t, "web", got.Spec.Containers[0].Name)
+		assert.Equal(t, pod.Spec.Containers[0].Ports, got.Spec.Containers[0].Ports)
+		assert.Equal(t, v1.PodRunning, got.Status.Phase)
+		assert.Equal(t, "10.0.0.1", got.Status.HostIP)
+		assert.Equal(t, pod.Status.HostIPs, got.Status.HostIPs)
+		assert.Equal(t, "10.1.0.5", got.Status.PodIP)
+		assert.Equal(t, pod.Status.PodIPs, got.Status.PodIPs)
+		require.Len(t, got.Status.ContainerStatuses, 1)
+		assert.Equal(t, "containerd://abc", got.Status.ContainerStatuses[0].ContainerID)
+	})
+
+	t.Run("drops fields nothing reads", func(t *testing.T) {
+		assert.Nil(t, got.Annotations)
+		assert.Nil(t, got.ManagedFields)
+		assert.Empty(t, got.Spec.Containers[0].Image)
+		assert.Nil(t, got.Spec.Containers[0].Env)
+		assert.Nil(t, got.Spec.InitContainers)
+		assert.Nil(t, got.Spec.Volumes)
+		assert.Nil(t, got.Spec.Tolerations)
+		assert.Nil(t, got.Status.Conditions)
+		assert.Empty(t, got.Status.ContainerStatuses[0].Image)
+	})
+
+	t.Run("idempotent", func(t *testing.T) {
+		again, err := Transform(got)
+		require.NoError(t, err)
+		assert.Equal(t, got, again)
+	})
+}
+
+func TestTransformPodWithoutContainerStatuses(t *testing.T) {
+	out, err := Transform(&v1.Pod{ObjectMeta: testMeta()})
+	require.NoError(t, err)
+	got := out.(*v1.Pod)
+	assert.Nil(t, got.Status.ContainerStatuses)
+	assert.Empty(t, got.Spec.Containers)
+}
+
 func TestTransformKeepsSpecOfOtherTypes(t *testing.T) {
 	tests := []struct {
 		name string
