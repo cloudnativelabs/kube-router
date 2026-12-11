@@ -354,11 +354,10 @@ func (nsc *NetworkServicesController) Run(healthChan chan<- *healthcheck.Control
 		return
 	default:
 		// We come up degraded rather than fatal, because a restart can't fix a rejected service
-		syncErr := metrics.RunObservedSync(healthChan, healthcheck.NetworkServicesController, nsc.doSync)
+		syncErr := metrics.RunObservedSync(healthChan, healthcheck.NetworkServicesController, nsc.initialSync)
 		if syncErr != nil {
 			klog.Errorf("initial full sync did not complete cleanly, continuing anyway: %v", syncErr)
 		}
-		nsc.readyForUpdates = true
 	}
 
 	// loop forever until notified to stop on stopCh
@@ -432,10 +431,27 @@ func (nsc *NetworkServicesController) sync(syncType int) {
 }
 
 func (nsc *NetworkServicesController) doSync() error {
-	// Joined rather than overwritten so the returned error covers the whole iteration
-	var syncErr error
 	nsc.mu.Lock()
 	defer nsc.mu.Unlock()
+	return nsc.syncAllLocked()
+}
+
+// initialSync runs the first full sync and marks the controller ready for updates before it releases the lock. Event
+// handlers only rebuild the Service they are about, so one that waited for the lock must see the controller ready: if
+// it skipped its event, nothing would correct that Service until the next periodic full sync.
+func (nsc *NetworkServicesController) initialSync() error {
+	nsc.mu.Lock()
+	defer nsc.mu.Unlock()
+	err := nsc.syncAllLocked()
+	nsc.readyForUpdates = true
+	return err
+}
+
+// syncAllLocked rebuilds the service and endpoint maps from the informer caches and syncs everything; the caller holds
+// nsc.mu
+func (nsc *NetworkServicesController) syncAllLocked() error {
+	// Joined rather than overwritten so the returned error covers the whole iteration
+	var syncErr error
 
 	// enable masquerade rule
 	if err := nsc.ensureMasqueradeIptablesRule(); err != nil {
