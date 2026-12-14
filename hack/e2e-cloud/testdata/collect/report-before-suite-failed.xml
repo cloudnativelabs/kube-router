@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+  <testsuites tests="7" disabled="4" errors="0" failures="1" time="3.71">
+      <testsuite name="Kubernetes e2e suite" package="/e2e/kubernetes/test/bin" tests="7" disabled="0" skipped="4" errors="0" failures="1" time="3.71" timestamp="2026-11-20T10:00:03">
+          <properties>
+              <property name="SuiteSucceeded" value="false"></property>
+              <property name="SuiteHasProgrammaticFocus" value="false"></property>
+              <property name="SpecialSuiteFailureReason" value=""></property>
+              <property name="RandomSeed" value="1763632803"></property>
+              <property name="ParallelTotal" value="2"></property>
+          </properties>
+          <testcase name="[SynchronizedAfterSuite]" classname="Kubernetes e2e suite" status="passed" time="0.41"></testcase>
+          <testcase name="[SynchronizedAfterSuite]" classname="Kubernetes e2e suite" status="passed" time="0.02"></testcase>
+          <testcase name="[It] [sig-network] DNS should provide DNS for the cluster [Conformance]" classname="Kubernetes e2e suite" status="skipped" time="0">
+              <skipped message="skipped"></skipped>
+          </testcase>
+          <testcase name="[It] [sig-network] Services should serve a basic endpoint from pods [Conformance]" classname="Kubernetes e2e suite" status="skipped" time="0">
+              <skipped message="skipped"></skipped>
+          </testcase>
+          <testcase name="[It] [sig-network] Services should serve multiport endpoints from pods [Conformance]" classname="Kubernetes e2e suite" status="skipped" time="0">
+              <skipped message="skipped"></skipped>
+          </testcase>
+          <testcase name="[It] [sig-network] [Feature:IPv6DualStack] should have ipv4 and ipv6 internal node ip" classname="Kubernetes e2e suite" status="skipped" time="0">
+              <skipped message="skipped"></skipped>
+          </testcase>
+          <testcase name="[ReportBeforeSuite] write the spec list" classname="Kubernetes e2e suite" status="failed" time="0.01">
+              <failure message="" type="failed">[FAILED] open /logs/artifacts/specs.txt: permission denied&#xA;In [ReportBeforeSuite] at: k8s.io/kubernetes/test/e2e/framework/test_context.go:561 @ 11/20/26 10:00:03.412&#xA;</failure>
+          </testcase>
+      </testsuite>
+  </testsuites>

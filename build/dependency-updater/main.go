@@ -165,14 +165,15 @@ func run() error {
 		allDiffs = append(allDiffs, results...)
 	}
 
-	// 3. CI env: blocks (Docker images + Go version in workflow files).
+	// 3. CI env: blocks (Docker images, Go version, and tool versions in workflow files).
 	// Pass resolvedGoVersion so GO_VERSION is derived from the Docker image tag,
 	// not fetched independently from go.dev.
-	if len(files.GitHubYAMLs) > 0 && (cats.Docker || cats.Go) {
+	if len(files.GitHubYAMLs) > 0 && (cats.Docker || cats.Go || cats.Tools) {
 		if *flagVerbose {
 			fmt.Printf("\nProcessing CI env blocks...\n")
 		}
-		results, warns, err := updater.UpdateCIEnv(files.GitHubYAMLs, lf, docker, goClient, resolvedGoVersion, cats, *flagDryRun, *flagVerbose)
+		results, warns, err := updater.UpdateCIEnv(files.GitHubYAMLs, lf, docker, goClient, gh, resolvedGoVersion, cats,
+			*flagDryRun, *flagVerbose)
 		allWarnings = append(allWarnings, warns...)
 		if err != nil {
 			allWarnings = append(allWarnings, fmt.Sprintf("CI env: %v", err))
