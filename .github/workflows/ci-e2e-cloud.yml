@@ -267,8 +267,10 @@ jobs:
     needs: image
     # needs.image succeeding isn't enough on its own: a job's default if is success(), which checks the whole
     # dependency chain behind image too, so ecr/build/push being skipped (the normal case, since a schedule or a
-    # plain dispatch leaves git_ref empty) would skip e2e right along with them without this override.
-    if: ${{ !cancelled() && !failure() }}
+    # plain dispatch leaves git_ref empty) would skip e2e right along with them without this override. But image
+    # itself skips on a fork's schedule run (no AWS access there), and skipped is neither cancelled nor failed, so
+    # we still have to check its result directly to keep that fork guard working.
+    if: ${{ !cancelled() && !failure() && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     environment: aws-integration
     permissions:
