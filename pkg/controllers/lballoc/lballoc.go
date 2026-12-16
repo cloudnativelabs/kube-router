@@ -49,6 +49,10 @@ type LoadBalancerController struct {
 	isDefault    bool
 	syncPeriod   time.Duration
 	unitTestWG   *sync.WaitGroup
+
+	leaseDuration time.Duration
+	renewDeadline time.Duration
+	retryPeriod   time.Duration
 }
 
 func getNamespace() (namespace string, err error) {
@@ -156,23 +160,32 @@ func (ir *ipRanges) Contains(ip net.IP) bool {
 	return utils.IsIPInRanges(ip, ir.ipRanges)
 }
 
+// runLeaderElection calls RunOrDie in a loop, because RunOrDie returns when the lease is lost
 func (lbc *LoadBalancerController) runLeaderElection(ctx context.Context, isLeaderChan chan<- bool) {
-	leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
-		Lock:            lbc.lock,
-		ReleaseOnCancel: true,
-		LeaseDuration:   15 * time.Second, //nolint:mnd // No reason for a 15 second constant
-		RenewDeadline:   10 * time.Second,
-		RetryPeriod:     2 * time.Second,
-		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(c context.Context) {
-				isLeaderChan <- true
+	for ctx.Err() == nil {
+		leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
+			Lock:            lbc.lock,
+			ReleaseOnCancel: true,
+			LeaseDuration:   lbc.leaseDuration,
+			RenewDeadline:   lbc.renewDeadline,
+			RetryPeriod:     lbc.retryPeriod,
+			Callbacks: leaderelection.LeaderCallbacks{
+				OnStartedLeading: func(c context.Context) {
+					select {
+					case isLeaderChan <- true:
+					case <-c.Done():
+					}
+				},
+				OnStoppedLeading: func() {
+					select {
+					case isLeaderChan <- false:
+					case <-ctx.Done():
+					}
+				},
+				OnNewLeader: func(_ string) {},
 			},
-			OnStoppedLeading: func() {
-				isLeaderChan <- false
-			},
-			OnNewLeader: func(_ string) {},
-		},
-	})
+		})
+	}
 }
 
 func (lbc *LoadBalancerController) OnAdd(obj any, isInitialList bool) {
@@ -504,6 +517,10 @@ func NewLoadBalancerController(clientset kubernetes.Interface,
 		clientset:    clientset,
 		isDefault:    config.LoadBalancerDefaultClass,
 		syncPeriod:   config.LoadBalancerSyncPeriod,
+
+		leaseDuration: 15 * time.Second, //nolint:mnd // No reason for a 15 second constant
+		renewDeadline: 10 * time.Second,
+		retryPeriod:   2 * time.Second,
 	}
 
 	svcInformer := informers.Services()

@@ -5,14 +5,19 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	v1core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 )
 
 const (
@@ -796,4 +801,58 @@ func TestNewLoadBalancerController(t *testing.T) {
 	if validatorErr == nil {
 		t.Fatal("expected validator to fail with IPv6 disabled, but it succeeded")
 	}
+}
+
+func expectLeaderState(t *testing.T, isLeaderChan <-chan bool, want bool) {
+	t.Helper()
+	select {
+	case got := <-isLeaderChan:
+		if got != want {
+			t.Fatalf("expected leader state %t, got %t", want, got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for leader state %t", want)
+	}
+}
+
+func TestRunLeaderElectionRejoinsAfterLosingLease(t *testing.T) {
+	var apiDown atomic.Bool
+	clientset := fake.NewSimpleClientset()
+	clientset.PrependReactor("*", "leases", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		if apiDown.Load() {
+			return true, nil, errors.New("api server unreachable")
+		}
+		return false, nil, nil
+	})
+
+	lbc := &LoadBalancerController{
+		lock: &resourcelock.LeaseLock{
+			LeaseMeta:  metav1.ObjectMeta{Name: "kube-router-lballoc", Namespace: "kube-system"},
+			Client:     clientset.CoordinationV1(),
+			LockConfig: resourcelock.ResourceLockConfig{Identity: testName},
+		},
+		leaseDuration: time.Second,
+		renewDeadline: 500 * time.Millisecond,
+		retryPeriod:   100 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	isLeaderChan := make(chan bool)
+	done := make(chan struct{})
+	go func() {
+		lbc.runLeaderElection(ctx, isLeaderChan)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	expectLeaderState(t, isLeaderChan, true)
+
+	apiDown.Store(true)
+	expectLeaderState(t, isLeaderChan, false)
+
+	apiDown.Store(false)
+	expectLeaderState(t, isLeaderChan, true)
 }
