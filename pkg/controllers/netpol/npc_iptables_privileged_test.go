@@ -20,6 +20,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 
+	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 )
 
@@ -184,6 +185,100 @@ func tNewController(t *testing.T, ipFamilies ...v1.IPFamily) *NetworkPolicyContr
 		npc.filterTableRules[ipFamily] = &bytes.Buffer{}
 	}
 	return npc
+}
+
+// tForwardRuleWriter lets the test prepend a foreign rule at the write boundary of either implementation.
+type tForwardRuleWriter struct {
+	utils.IPTablesHandler
+	utils.IPTablesSaveRestorer
+	prepend func()
+}
+
+func (w tForwardRuleWriter) Insert(table, chain string, pos int, spec ...string) error {
+	err := w.IPTablesHandler.Insert(table, chain, pos, spec...)
+	if err == nil && chain == "FORWARD" {
+		w.prepend()
+	}
+	return err
+}
+
+func (w tForwardRuleWriter) Restore(table string, payload []byte) error {
+	if bytes.Contains(payload, []byte("\n-I FORWARD ")) {
+		w.prepend()
+	}
+	return w.IPTablesSaveRestorer.Restore(table, payload)
+}
+
+func TestPrivilegedEnsureTopLevelChainsPositionsForwardJump(t *testing.T) {
+	const jump = `-A FORWARD -m comment --comment "kube-router netpol - TEMCG2JMHZYE7H7T" -j KUBE-ROUTER-FORWARD`
+	const forward = "-A FORWARD -j KUBE-FORWARD"
+	const services = "-A FORWARD -j KUBE-SERVICES"
+	const firewall = "-A FORWARD -j KUBE-PROXY-FIREWALL"
+	tests := []struct {
+		name    string
+		initial []string
+		prepend bool
+		want    []string
+	}{
+		{
+			name:    "concurrent prepend",
+			initial: []string{forward, services, jump},
+			prepend: true,
+			want:    []string{jump, firewall, forward, services},
+		},
+		{
+			name:    "duplicate with first jump already in position",
+			initial: []string{jump, forward, services, jump},
+			want:    []string{jump, forward, services},
+		},
+	}
+	for _, backend := range tBackends {
+		for _, family := range tFamilies {
+			for _, tt := range tests {
+				t.Run(backend+"/"+string(family)+"/"+tt.name, func(t *testing.T) {
+					tCheckPositionedForwardJump(t, backend, family, tt.initial, tt.prepend, tt.want)
+				})
+			}
+		}
+	}
+}
+
+func tCheckPositionedForwardJump(t *testing.T, backend string, family v1.IPFamily, initial []string,
+	prepend bool, want []string,
+) {
+	t.Helper()
+	setUpIptablesTest(t)
+	tUseBackend(t, backend, family)
+	npc := tNewController(t, family)
+	ranges, err := svcip.NewValidator(svcip.Config{
+		ClusterIPCIDRs: []string{tFamilyFixture(family, "10.43.0.0/16")},
+		EnableIPv4:     family == v1.IPv4Protocol,
+		EnableIPv6:     family == v1.IPv6Protocol,
+	})
+	require.NoError(t, err)
+	npc.ipRanges = ranges
+	npc.serviceNodePortRange = "30000:32767"
+
+	handler, restorer := npc.iptablesCmdHandlers[family], npc.iptablesSaveRestore[family]
+	const declarations = "*filter\n:KUBE-FORWARD - [0:0]\n:KUBE-SERVICES - [0:0]\n" +
+		":KUBE-PROXY-FIREWALL - [0:0]\n:KUBE-ROUTER-FORWARD - [0:0]\n"
+	require.NoError(t, restorer.Restore("filter", []byte(declarations+strings.Join(initial, "\n")+"\nCOMMIT\n")))
+
+	writes := 0
+	writer := tForwardRuleWriter{IPTablesHandler: handler, IPTablesSaveRestorer: restorer, prepend: func() {
+		writes++
+		if prepend && writes == 1 {
+			require.NoError(t, handler.Insert("filter", "FORWARD", 1, "-j", "KUBE-PROXY-FIREWALL"))
+		}
+	}}
+	npc.iptablesCmdHandlers[family], npc.iptablesSaveRestore[family] = writer, writer
+	for range 2 {
+		require.NoError(t, npc.ensureTopLevelChains())
+		rules, err := handler.List("filter", "FORWARD")
+		require.NoError(t, err)
+		assert.Equal(t, append([]string{"-P FORWARD ACCEPT"}, want...), rules)
+	}
+	assert.Equal(t, 1, writes, "a second sync should leave the reconciled jump in place")
 }
 
 // tSaveCleanupRestore runs the iptables-save, cleanupStaleRules and iptables-restore steps of a full sync (or of a
