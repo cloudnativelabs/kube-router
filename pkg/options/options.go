@@ -64,6 +64,7 @@ type KubeRouterConfig struct {
 	IpvsGracefulPeriod             time.Duration
 	IpvsGracefulTermination        bool
 	IpvsPermitAll                  bool
+	IpvsMinSyncPeriod              time.Duration
 	IpvsSyncPeriod                 time.Duration
 	Kubeconfig                     string
 	LoadBalancerCIDRs              []string
@@ -213,6 +214,10 @@ func (s *KubeRouterConfig) AddFlags(fs *pflag.FlagSet) {
 		"Enables the experimental IPVS graceful termination capability")
 	fs.BoolVar(&s.IpvsPermitAll, "ipvs-permit-all", true,
 		"Enables rule to accept all incoming traffic to service VIP's on the node.")
+	fs.DurationVar(&s.IpvsMinSyncPeriod, "ipvs-min-sync-period", s.IpvsMinSyncPeriod,
+		"The minimum time between ipvs config synchronizations triggered by service and endpoint changes "+
+			"(e.g. '1s', '500ms'). Changes that arrive sooner are applied together in the next synchronization. "+
+			"0, the default, synchronizes on every change.")
 	fs.DurationVar(&s.IpvsSyncPeriod, "ipvs-sync-period", s.IpvsSyncPeriod,
 		"The delay between ipvs config synchronizations (e.g. '5s', '1m', '2h22m'). Must be greater than 0.")
 	fs.StringVar(&s.Kubeconfig, "kubeconfig", s.Kubeconfig,
