@@ -161,6 +161,12 @@ The suite runs specs in parallel via the ginkgo CLI. In order of precedence, the
   fully serial run.
 - **`E2E_FOCUS`** / **`E2E_SKIP`** - `NO_DEFAULT_SET` - Regexes passed to ginkgo `--focus` / `--skip` so you
   can run a single spec instead of the whole suite.
+- **`E2E_SERVICE_REFUSAL`** - `NO_DEFAULT_SET` - Set to `true` to run the spec that expects kube-proxy to refuse
+  connections to a Service without endpoints.
+- **`E2E_NETPOL_BENCH`** - `standard` - `netpol-only` keeps kind's CNI, uses kube-router for policy only and runs just
+  the refusal spec, which can't pass on the standard bench while kube-proxy uses iptables.
+- **`E2E_NETPOL_DEFER_ACCEPT`** - `NO_DEFAULT_SET` - Set to `true` to deploy kube-router with `--netpol-defer-accept`.
+- **`E2E_KUBE_PROXY_MODE`** - `iptables` - kube-proxy mode of the kind cluster (`iptables` or `nftables`).
 
 Because a given deployment is either default-deny or not, and either iptables or nftables, covering every spec
 takes four runs with different combinations (any spec whose gate isn't met reports as skipped, not failed).
