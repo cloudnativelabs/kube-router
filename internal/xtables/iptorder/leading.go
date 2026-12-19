@@ -51,7 +51,8 @@ func NewRule(chain string, ruleSpec ...string) (Rule, error) {
 	return Rule{Spec: strings.Join(ruleSpec, " "), ID: " --comment " + comment + " "}, nil
 }
 
-func (r Rule) matches(savedRule string) bool {
+// Matches returns whether savedRule, as iptables -S or iptables-save print it, is this rule
+func (r Rule) Matches(savedRule string) bool {
 	return strings.Contains(savedRule, r.ID)
 }
 
@@ -146,10 +147,10 @@ func moveToFront(chain string, savedRules []string, want []Rule) string {
 	var copies []string
 	inPlace := len(savedRules) >= len(want)
 	for i, savedRule := range savedRules {
-		if slices.ContainsFunc(want, func(rule Rule) bool { return rule.matches(savedRule) }) {
+		if slices.ContainsFunc(want, func(rule Rule) bool { return rule.Matches(savedRule) }) {
 			copies = append(copies, savedRule)
 		}
-		if i < len(want) && !want[i].matches(savedRule) {
+		if i < len(want) && !want[i].Matches(savedRule) {
 			inPlace = false
 		}
 	}

@@ -179,7 +179,7 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 	npc.ensureTailChainPosition()
 
 	// Makes sure that the ACCEPT rules for packets marked with "0x20000" are added to the end of each of kube-router's
-	// top level chains
+	// top level chains, or with --netpol-defer-accept to the built-in chains
 	npc.ensureExplicitAccept()
 
 	err = npc.cleanupStaleRules(activePolicyChains, activePodFwChains, false)
@@ -348,19 +348,30 @@ func (npc *NetworkPolicyControllerIptables) saveFilterTable(family v1core.IPFami
 	return nil
 }
 
-// IMPORTANT: this comment (and the ones flagged "frozen" in ensureTailChainPosition,
+func inlineAcceptSpec() []string {
+	comment := "\"rule to explicitly ACCEPT traffic that comply to network policies\""
+	return []string{"-m", "comment", "--comment", comment, "-m", "mark", "--mark", "0x20000/0x20000", "-j", "ACCEPT"}
+}
+
+// IMPORTANT: the comment in inlineAcceptSpec (and the ones flagged "frozen" in ensureTailChainPosition,
 // ensureCommonPolicyChain, ensureDefaultNetworkPolicyChain, leadingRules) feeds an
 // AppendUnique/Exists check against live iptables, so it is part of the rule's identity: rewording
 // it orphans the old rule on upgrade and appends a duplicate that nothing cleans up.
 func (npc *NetworkPolicyControllerIptables) ensureExplicitAccept() {
 	// for the traffic to/from the local pod's let network policy controller be
 	// authoritative entity to ACCEPT the traffic if it complies to network policies
-	for _, filterTableRules := range npc.filterTableRules {
+	for family, filterTableRules := range npc.filterTableRules {
+		if npc.deferAccept {
+			err := npc.ensureDeferredAccept(family)
+			if err == nil {
+				// The built-in chains accept, so drop the inline ACCEPT that an earlier run left in the saved table.
+				dropInlineAccept(filterTableRules)
+				continue
+			}
+			klog.Errorf("failed to place the deferred ACCEPT for %s, keeping the inline ACCEPT: %v", family, err)
+		}
 		for _, chain := range defaultChains {
-			comment := "\"rule to explicitly ACCEPT traffic that comply to network policies\""
-			args := []string{"-m", "comment", "--comment", comment, "-m", "mark", "--mark", "0x20000/0x20000",
-				"-j", "ACCEPT"}
-			utils.AppendUnique(filterTableRules, chain, args)
+			utils.AppendUnique(filterTableRules, chain, inlineAcceptSpec())
 		}
 	}
 }
@@ -496,7 +507,8 @@ func (npc *NetworkPolicyControllerIptables) destroyLocalPodsIPSet() {
 
 // populateDefaultTailChain appends rules into KUBE-NWPLCY-TAIL. Callers must ensure the chain exists and is empty.
 //
-// When --netpol-default-deny is disabled, only the ACCEPT-on-mark rule is appended (1 rule total).
+// When --netpol-default-deny is disabled, only the ACCEPT-on-mark rule is appended (1 rule total). With
+// --netpol-defer-accept that rule is a RETURN in both layouts.
 //
 // When --netpol-default-deny is enabled, the chain layout is, per CIDR:
 //  1. -s <CIDR> -m set ! --match-set kube-router-local-pods src -j REJECT  (ipset-gated, NEW)
@@ -518,8 +530,12 @@ func (npc *NetworkPolicyControllerIptables) populateDefaultTailChain(
 	}
 
 	acceptComment := "accept netpol-ok"
+	acceptTarget := "ACCEPT"
+	if npc.deferAccept {
+		acceptTarget = "RETURN" // the ACCEPT is in the built-in chains, see ensureDeferredAccept
+	}
 	acceptArgs := []string{"-m", "comment", "--comment", acceptComment,
-		"-m", "mark", "--mark", "0x20000/0x20000", "-j", "ACCEPT"}
+		"-m", "mark", "--mark", "0x20000/0x20000", "-j", acceptTarget}
 	if err := iptablesCmdHandler.Append("filter", kubeTailNetpolChain, acceptArgs...); err != nil {
 		klog.Fatalf("failed to add ACCEPT rule to %s due to %s",
 			kubeTailNetpolChain, err.Error())
@@ -725,6 +741,16 @@ func (npc *NetworkPolicyControllerIptables) cleanupStaleRules(activePolicyChains
 	cleanupPodFwChains := make([]string, 0)
 	cleanupPolicyChains := make([]string, 0)
 
+	// An earlier run with --netpol-defer-accept can have left these behind. Without the flag they go in the same
+	// restore that brings the inline ACCEPT back.
+	var staleAccepts map[string]iptorder.Rule
+	if deleteDefaultChains || !npc.deferAccept {
+		var err error
+		if staleAccepts, err = deferredAcceptRules(); err != nil {
+			return err
+		}
+	}
+
 	for ipFamily, iptablesCmdHandler := range npc.iptablesCmdHandlers {
 		// find iptables chains and ipsets that are no longer used by comparing current to the active maps we were passed
 		chains, err := iptablesCmdHandler.ListChains("filter")
@@ -774,7 +800,8 @@ func (npc *NetworkPolicyControllerIptables) cleanupStaleRules(activePolicyChains
 			if !isNetpolChain(chain) {
 				// A jump into a chain that is deleted below would make the whole restore fail, so it is deleted
 				// first. These are the jumps from the builtin chains when deleteDefaultChains is set.
-				if strings.HasPrefix(rule, "-A ") && ruleJumpsTo(rule, staleChains) {
+				staleAccept, ok := staleAccepts[chain]
+				if strings.HasPrefix(rule, "-A ") && (ruleJumpsTo(rule, staleChains) || ok && staleAccept.Matches(rule)) {
 					newRules.WriteString("-D" + strings.TrimPrefix(rule, "-A") + "\n")
 				}
 				continue // Skip rules that are not managed by kube-router
