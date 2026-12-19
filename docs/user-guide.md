@@ -30,6 +30,7 @@
   - [Upgrading](#upgrading)
   - [Shared Flags](#shared-flags)
 - [NetworkPolicy Default-Deny](#networkpolicy-default-deny)
+- [Deferring the NetworkPolicy ACCEPT](#deferring-the-networkpolicy-accept)
 - [Controlling Service Locality or Traffic Policies](#controlling-service-locality-or-traffic-policies)
 - [Hairpin Mode](#hairpin-mode)
   - [Hairpin Mode Example](#hairpin-mode-example)
@@ -161,6 +162,7 @@ Usage of kube-router:
       --metrics-path string                           Prometheus metrics path (default "/metrics")
       --metrics-port uint16                           Prometheus metrics port, (Default 0, Disabled)
       --netpol-default-deny                           Default policy to use for pods to have before NetworkPolicy is applied
+      --netpol-defer-accept                           Accept policy-compliant traffic in INPUT/FORWARD/OUTPUT after the last jump to a KUBE-* chain instead of inside kube-router's chains, so later chains such as kube-proxy's can still reject it (iptables backend only)
       --nodeport-bindon-all-ip                        For service of NodePort type create IPVS service that listens on all IP's of the node.
       --nodes-full-mesh                               Each node in the cluster will setup BGP peering with rest of the nodes. (default true)
       --overlay-encap string                          Valid encapsulation types are "ipip" or "fou" (if set to "fou", the udp port can be specified via "overlay-encap-port") (default "ipip")
@@ -480,6 +482,19 @@ CIDRs cannot be detected), see [NetworkPolicy not enforced on freshly-launched p
 troubleshooting guide.
 
 [netpol-default-deny]: troubleshoot.md#networkpolicy-not-enforced-on-freshly-launched-pods
+
+## Deferring the NetworkPolicy ACCEPT
+
+By default the iptables policy controller accepts policy-compliant traffic inside its own `KUBE-ROUTER-*` chains, which
+ends the built-in chain. Later rules never see that traffic, so kube-proxy's REJECT for a Service without endpoints is
+skipped and connections time out instead of being refused.
+
+With `--netpol-defer-accept`, kube-router returns from its chains and puts the ACCEPT into `INPUT`, `FORWARD` and
+`OUTPUT` right after the last jump to a `KUBE-*` chain. kube-proxy can still reject it; host rules after the ACCEPT
+still never see accepted traffic. Turning the flag off or `--cleanup-config` removes these rules.
+
+With `--run-router=true`, the routing controller's own `FORWARD` ACCEPT rules come first, so forwarded pod traffic is
+still accepted there. iptables only: an nftables `accept` ends only its own base chain.
 
 ## Controlling Service Locality or Traffic Policies
 

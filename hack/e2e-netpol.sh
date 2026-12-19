@@ -39,6 +39,11 @@
 #                                            (ginkgo --focus)
 #   E2E_SKIP           regex                 Skip specs matching the regex
 #                                            (ginkgo --skip)
+#   E2E_SERVICE_REFUSAL true               Run the Service-without-endpoints refusal spec (default: unset)
+#   E2E_SERVICE_REFUSAL_IPV6 true          Also assert IPv6 refusal, not only report it (default: unset)
+#   E2E_NETPOL_DEFER_ACCEPT true           Start kube-router with --netpol-defer-accept (default: unset)
+#   E2E_NETPOL_BENCH   netpol-only         kind's CNI, kube-router enforces policy only, refusal spec only
+#   E2E_KUBE_PROXY_MODE iptables | nftables kube-proxy mode of the kind cluster (default: iptables)
 #   E2E_TEST_BINARY    path/to/netpol.test   Run this prebuilt test binary rather
 #                                            than compiling the suite ("matrix"
 #                                            sets it for every suite)
@@ -87,6 +92,11 @@ E2E_LONG="${E2E_LONG:-}"
 E2E_PROCS="${E2E_PROCS:-4}"
 E2E_FOCUS="${E2E_FOCUS:-}"
 E2E_SKIP="${E2E_SKIP:-}"
+E2E_SERVICE_REFUSAL="${E2E_SERVICE_REFUSAL:-}"
+E2E_SERVICE_REFUSAL_IPV6="${E2E_SERVICE_REFUSAL_IPV6:-}"
+E2E_NETPOL_DEFER_ACCEPT="${E2E_NETPOL_DEFER_ACCEPT:-}"
+E2E_NETPOL_BENCH="${E2E_NETPOL_BENCH:-}"
+E2E_KUBE_PROXY_MODE="${E2E_KUBE_PROXY_MODE:-}"
 KUBE_ROUTER_IMAGE="${KUBE_ROUTER_IMAGE:-kube-router:e2e-test}"
 # The image the suite runs its test pods from, declared once in framework_test.go
 TEST_IMAGE="$(sed -n 's/^[[:space:]]*testImage[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' \
@@ -100,6 +110,19 @@ SKIP_CLEANUP="${SKIP_CLEANUP:-0}"
 : "${KIND_VERSION:?is unset and not declared in ${CI_WORKFLOW}}"
 : "${KIND_NODE_IMAGE:?is unset and not declared in ${CI_WORKFLOW}}"
 : "${TEST_IMAGE:?could not be read from test/e2e/netpol/framework_test.go}"
+case "${E2E_NETPOL_BENCH}" in
+    "" | standard | netpol-only) ;;
+    *) echo "E2E_NETPOL_BENCH must be standard or netpol-only, not '${E2E_NETPOL_BENCH}'" >&2; exit 1 ;;
+esac
+case "${E2E_KUBE_PROXY_MODE}" in
+    "" | iptables | nftables) ;;
+    *) echo "E2E_KUBE_PROXY_MODE must be iptables or nftables, not '${E2E_KUBE_PROXY_MODE}'" >&2; exit 1 ;;
+esac
+# Only the refusal spec can pass beside kind's own CNI: as the router, kube-router's FORWARD ACCEPT precedes the REJECT
+if [[ "${E2E_NETPOL_BENCH}" == "netpol-only" ]]; then
+    E2E_SERVICE_REFUSAL=true
+    E2E_FOCUS="${E2E_FOCUS:-Service refusal}"
+fi
 # We always run this copy rather than whatever kind is on PATH (GitHub's runners ship their own), so that the version
 # we declare is the version we use
 KIND="${REPO_ROOT}/_output/kind/${KIND_VERSION}/kind"
@@ -181,16 +204,23 @@ cmd_install_kind() {
 }
 
 cmd_create_cluster() {
-    log "Creating Kind cluster '${KIND_CLUSTER_NAME}' (dual-stack, no default CNI, two workers)"
+    local networking="  ipFamily: dual"
+    if [[ "${E2E_NETPOL_BENCH}" != "netpol-only" ]]; then
+        networking="  disableDefaultCNI: true"$'\n'"${networking}"
+    fi
+    if [[ -n "${E2E_KUBE_PROXY_MODE}" ]]; then
+        networking+=$'\n'"  kubeProxyMode: ${E2E_KUBE_PROXY_MODE}"
+    fi
+    log "Creating Kind cluster '${KIND_CLUSTER_NAME}' (dual-stack, two workers," \
+        "bench=${E2E_NETPOL_BENCH:-standard}, kube-proxy=${E2E_KUBE_PROXY_MODE:-default})"
     run_kind create cluster \
         --image "${KIND_NODE_IMAGE}" \
         --name "${KIND_CLUSTER_NAME}" \
-        --config - <<'EOF'
+        --config - <<EOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
-  disableDefaultCNI: true
-  ipFamily: dual
+${networking}
 nodes:
   - role: control-plane
   # kind keeps the control plane tainted, so we need two workers for the suite to put servers and clients on
@@ -225,28 +255,42 @@ cmd_load_image() {
 }
 
 cmd_deploy() {
-    log "Deploying kube-router (backend=${BACKEND}, default-deny=${DEFAULT_DENY})"
+    log "Deploying kube-router (backend=${BACKEND}, default-deny=${DEFAULT_DENY}," \
+        "defer-accept=${E2E_NETPOL_DEFER_ACCEPT:-false}, bench=${E2E_NETPOL_BENCH:-standard})"
+    # The netpol-only bench runs kube-router as the firewall beside kind's CNI, from a manifest whose args sit deeper
+    local manifest_file=daemonset/generic-kuberouter.yaml
+    local router_anchor='"--run-router=true"' args_anchor='"--bgp-graceful-restart=true"' indent="        "
+    if [[ "${E2E_NETPOL_BENCH}" == "netpol-only" ]]; then
+        manifest_file=daemonset/kube-router-firewall-daemonset.yaml
+        router_anchor='"--run-router=false"'
+        args_anchor='"--enable-cni=false"'
+        indent="          "
+    fi
     MANIFEST=$(
         sed 's|[^ ]*cloudnativelabs/kube-router[^ ]*|'"${KUBE_ROUTER_IMAGE}"'|g' \
-            daemonset/generic-kuberouter.yaml \
+            "${manifest_file}" \
         | sed 's|imagePullPolicy: Always|imagePullPolicy: Never|g'
     )
     # The Kind cluster is always created dual-stack (see cmd_create_cluster), so we enable IPv6 in
     # kube-router to match. Without this the netpol controller runs IPv4-only and silently ignores
     # IPv6 ipBlock peers, which breaks the dual-stack / IPv6 specs.
     MANIFEST=$(echo "${MANIFEST}" \
-        | sed 's|"--run-router=true"|"--run-router=true"\n        - "--enable-ipv6=true"|')
+        | sed 's|'"${router_anchor}"'|'"${router_anchor}"'\n'"${indent}"'- "--enable-ipv6=true"|')
     # The manifest inherits the 1s default probe timeout, which got kube-router liveness-killed
     # mid-suite on a loaded machine at least once, so we relax it for e2e only
     MANIFEST=$(echo "${MANIFEST}" \
         | sed 's|periodSeconds: 3|periodSeconds: 3\n          timeoutSeconds: 5|')
     if [[ "${BACKEND}" == "nftables" ]]; then
         MANIFEST=$(echo "${MANIFEST}" \
-            | sed 's|"--bgp-graceful-restart=true"|"--bgp-graceful-restart=true"\n        - "--use-nftables-for-netpol=true"|')
+            | sed 's|'"${args_anchor}"'|'"${args_anchor}"'\n'"${indent}"'- "--use-nftables-for-netpol=true"|')
     fi
     if [[ "${DEFAULT_DENY}" == "true" ]]; then
         MANIFEST=$(echo "${MANIFEST}" \
-            | sed 's|"--bgp-graceful-restart=true"|"--bgp-graceful-restart=true"\n        - "--netpol-default-deny=true"|')
+            | sed 's|'"${args_anchor}"'|'"${args_anchor}"'\n'"${indent}"'- "--netpol-default-deny=true"|')
+    fi
+    if [[ "${E2E_NETPOL_DEFER_ACCEPT}" == "true" ]]; then
+        MANIFEST=$(echo "${MANIFEST}" \
+            | sed 's|'"${args_anchor}"'|'"${args_anchor}"'\n'"${indent}"'- "--netpol-defer-accept=true"|')
     fi
     echo "=== Final kube-router DaemonSet manifest ==="
     echo "${MANIFEST}"
@@ -292,7 +336,8 @@ cmd_run_tests() {
     if [[ -n "${E2E_SKIP}" ]]; then
         ginkgo_args+=(--skip="${E2E_SKIP}")
     fi
-    E2E=1 E2E_LONG="${E2E_LONG}" BACKEND="${BACKEND}" \
+    E2E=1 E2E_LONG="${E2E_LONG}" BACKEND="${BACKEND}" E2E_SERVICE_REFUSAL="${E2E_SERVICE_REFUSAL}" \
+        E2E_SERVICE_REFUSAL_IPV6="${E2E_SERVICE_REFUSAL_IPV6}" \
         go run github.com/onsi/ginkgo/v2/ginkgo "${ginkgo_args[@]}" "${E2E_TEST_BINARY:-./test/e2e/netpol}"
 }
 

@@ -16,7 +16,35 @@ on:
     - master
     - v[1-9].*
     - prep-v[1-9].*
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      service-refusal:
+        description: Run the spec that a Service with no endpoints refuses connections
+        type: boolean
+        default: false
+      service-refusal-ipv6:
+        description: Also require the no-endpoint Service to refuse over IPv6; otherwise its IPv6 outcome is only reported
+        type: boolean
+        default: false
+      netpol-defer-accept:
+        description: Start kube-router with --netpol-defer-accept=true
+        type: boolean
+        default: false
+      bench:
+        description: standard runs kube-router as the CNI; netpol-only keeps kind's CNI and runs only its NetworkPolicy
+          controller (and only the refusal spec)
+        type: choice
+        options:
+        - standard
+        - netpol-only
+        default: standard
+      kube-proxy-mode:
+        description: kube-proxy mode of the kind cluster
+        type: choice
+        options:
+        - iptables
+        - nftables
+        default: iptables
 
 permissions:
   contents: read
@@ -67,6 +95,12 @@ jobs:
       BACKEND: ${{ matrix.backend }}
       DEFAULT_DENY: ${{ matrix.default-deny }}
       KIND_CLUSTER_NAME: e2e
+      # Empty on push and pull_request, which leaves both specs and the flag off
+      E2E_SERVICE_REFUSAL: ${{ inputs.service-refusal }}
+      E2E_SERVICE_REFUSAL_IPV6: ${{ inputs.service-refusal-ipv6 }}
+      E2E_NETPOL_DEFER_ACCEPT: ${{ inputs.netpol-defer-accept }}
+      E2E_NETPOL_BENCH: ${{ inputs.bench }}
+      E2E_KUBE_PROXY_MODE: ${{ inputs.kube-proxy-mode }}
     strategy:
       fail-fast: false
       matrix:
