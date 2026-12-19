@@ -6,7 +6,6 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
-	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,7 +19,6 @@ import (
 	"github.com/coreos/go-iptables/iptables"
 	v1core "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
-	netutils "k8s.io/utils/net"
 )
 
 // NetworkPolicyControllerIptables is the iptables-based implementation of NetworkPolicyController.
@@ -32,6 +30,9 @@ type NetworkPolicyControllerIptables struct {
 	iptablesCmdHandlers map[v1core.IPFamily]utils.IPTablesHandler
 	iptablesSaveRestore map[v1core.IPFamily]utils.IPTablesSaveRestorer
 	ipSetHandlers       map[v1core.IPFamily]utils.IPSetHandler
+
+	// deferAcceptRemoved is set once the built-in chain copies of the deferred ACCEPT are gone (flag off)
+	deferAcceptRemoved bool
 }
 
 // Run runs forever till we receive notification on stopCh
@@ -223,6 +224,8 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 		}
 	}
 
+	npc.removeDeferredAcceptOnce()
+
 	err = npc.cleanupStaleIPSets(activePolicyIPSets)
 	if err != nil {
 		return fmt.Errorf("failed to cleanup stale ipsets: %w", err)
@@ -231,36 +234,66 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 	return nil
 }
 
-func (npc *NetworkPolicyControllerIptables) iptablesCmdHandlerForCIDR(cidr *net.IPNet) (utils.IPTablesHandler, error) {
-	if netutils.IsIPv4CIDR(cidr) {
-		return npc.iptablesCmdHandlers[v1core.IPv4Protocol], nil
+// decorateRuleSpec returns a copy of ruleSpec whose comment ends in the rule's id, and the comment's index.
+func decorateRuleSpec(chain string, ruleSpec []string) ([]string, int, error) {
+	commentIndex := slices.Index(ruleSpec, "--comment") + 1
+	if commentIndex == 0 || commentIndex == len(ruleSpec) {
+		return nil, 0, fmt.Errorf("missing comment in rule for %s chain: %v", chain, ruleSpec)
 	}
-	if netutils.IsIPv6CIDR(cidr) {
-		return npc.iptablesCmdHandlers[v1core.IPv6Protocol], nil
-	}
-
-	return nil, errors.New("invalid CIDR")
+	hash := sha256.Sum256([]byte(chain + strings.Join(ruleSpec, "")))
+	ruleSpec = slices.Clone(ruleSpec)
+	ruleSpec[commentIndex] += " - " + base32.StdEncoding.EncodeToString(hash[:])[:16]
+	return ruleSpec, commentIndex, nil
 }
 
-func (npc *NetworkPolicyControllerIptables) allowTrafficToClusterIPRange(
-	serviceVIPPosition int,
-	serviceClusterIPRange *net.IPNet,
-	addUUIDForRuleSpec func(chain string, ruleSpec *[]string) (string, error),
-	ensureRuleAtPosition func(iptablesCmdHandler utils.IPTablesHandler,
-		chain string, ruleSpec []string, uuid string, position int),
-	comment string) {
-	whitelistServiceVips := []string{"-m", "comment", "--comment", comment,
-		"-d", serviceClusterIPRange.String(), "-j", "RETURN"}
-	uuid, err := addUUIDForRuleSpec(kubeInputChainName, &whitelistServiceVips)
+func (npc *NetworkPolicyControllerIptables) ensureRuleAtPosition(
+	family v1core.IPFamily, chain string, position int, ruleSpec []string,
+) error {
+	const table = "filter"
+	ruleSpec, commentIndex, err := decorateRuleSpec(chain, ruleSpec)
 	if err != nil {
-		klog.Fatalf("Failed to get uuid for rule: %s", err.Error())
+		return err
 	}
-	iptablesCmdHandler, err := npc.iptablesCmdHandlerForCIDR(serviceClusterIPRange)
+	commentMatch := " --comment " + strconv.Quote(ruleSpec[commentIndex]) + " "
+
+	handler := npc.iptablesCmdHandlers[family]
+	rules, err := handler.List(table, chain)
 	if err != nil {
-		klog.Fatalf("Failed to get iptables handler: %s", err.Error())
+		return fmt.Errorf("list rules in %s chain: %w", chain, err)
 	}
-	ensureRuleAtPosition(iptablesCmdHandler,
-		kubeInputChainName, whitelistServiceVips, uuid, serviceVIPPosition)
+
+	var rulePosition, currentPosition, copies int
+	for _, rule := range rules {
+		if !strings.HasPrefix(rule, "-A ") {
+			continue // Chain policies and declarations do not occupy rule positions.
+		}
+		rulePosition++
+		if strings.Contains(rule, commentMatch) {
+			currentPosition = rulePosition
+			copies++
+		}
+	}
+
+	switch {
+	case copies == 1 && currentPosition == position:
+		return nil
+	case copies == 0:
+		if err := handler.Insert(table, chain, position, ruleSpec...); err != nil {
+			return fmt.Errorf("insert rule at position %d in %s chain: %w", position, chain, err)
+		}
+		return nil
+	}
+
+	// Delete by full specification and reinsert in one no-flush transaction. A concurrent prepend
+	// can change positions, and separate delete and insert commands would temporarily remove the rule.
+	ruleSpec[commentIndex] = strconv.Quote(ruleSpec[commentIndex])
+	spec := strings.Join(ruleSpec, " ")
+	deletes := strings.Repeat(fmt.Sprintf("-D %s %s\n", chain, spec), copies)
+	payload := fmt.Sprintf("*filter\n%s-I %s %d %s\nCOMMIT\n", deletes, chain, position, spec)
+	if err := npc.iptablesSaveRestore[family].Restore(table, []byte(payload)); err != nil {
+		return fmt.Errorf("move rule to position %d in %s chain: %w", position, chain, err)
+	}
+	return nil
 }
 
 // Creates custom chains KUBE-ROUTER-INPUT, KUBE-ROUTER-FORWARD, KUBE-ROUTER-OUTPUT
@@ -275,69 +308,7 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 	const serviceVIPPosition = 1
 	rulePosition := map[v1core.IPFamily]int{v1core.IPv4Protocol: 1, v1core.IPv6Protocol: 1}
 
-	addUUIDForRuleSpec := func(chain string, ruleSpec *[]string) (string, error) {
-		hash := sha256.Sum256([]byte(chain + strings.Join(*ruleSpec, "")))
-		encoded := base32.StdEncoding.EncodeToString(hash[:])[:16]
-		for idx, part := range *ruleSpec {
-			if part == "--comment" {
-				(*ruleSpec)[idx+1] = (*ruleSpec)[idx+1] + " - " + encoded
-				return encoded, nil
-			}
-		}
-		return "", fmt.Errorf("could not find a comment in the ruleSpec string given: %s",
-			strings.Join(*ruleSpec, " "))
-	}
-
-	ensureRuleAtPosition := func(
-		iptablesCmdHandler utils.IPTablesHandler, chain string, ruleSpec []string, uuid string, position int) {
-		exists, err := iptablesCmdHandler.Exists("filter", chain, ruleSpec...)
-		if err != nil {
-			klog.Fatalf("Failed to verify rule exists in %s chain due to %s", chain, err.Error())
-		}
-		if !exists {
-			klog.V(2).Infof("Rule '%s' doesn't exist in chain %s, inserting at position %d",
-				strings.Join(ruleSpec, " "), chain, position)
-			err := iptablesCmdHandler.Insert("filter", chain, position, ruleSpec...)
-			if err != nil {
-				klog.Fatalf("Failed to run iptables command to insert in %s chain %s", chain, err.Error())
-			}
-			return
-		}
-		rules, err := iptablesCmdHandler.List("filter", chain)
-		if err != nil {
-			klog.Fatalf("failed to list rules in filter table %s chain due to %s", chain, err.Error())
-		}
-
-		var ruleNo, ruleIndexOffset int
-		for i, rule := range rules {
-			rule = strings.Replace(rule, "\"", "", 2) // removes quote from comment string
-			if strings.HasPrefix(rule, "-P") || strings.HasPrefix(rule, "-N") {
-				// if this chain has a default policy, then it will show as rule #1 from iptablesCmdHandler.List so we
-				// need to account for this offset
-				ruleIndexOffset++
-				continue
-			}
-			if strings.Contains(rule, uuid) {
-				// range uses a 0 index, but iptables uses a 1 index so we need to increase ruleNo by 1
-				ruleNo = i + 1 - ruleIndexOffset
-				break
-			}
-		}
-		if ruleNo != position {
-			klog.V(2).Infof("Rule '%s' existed in chain %s, but was in position %d instead of %d, "+
-				"moving...", strings.Join(ruleSpec, " "), chain, ruleNo, position)
-			err = iptablesCmdHandler.Insert("filter", chain, position, ruleSpec...)
-			if err != nil {
-				klog.Fatalf("Failed to run iptables command to insert in %s chain %s", chain, err.Error())
-			}
-			err = iptablesCmdHandler.Delete("filter", chain, strconv.Itoa(ruleNo+1))
-			if err != nil {
-				klog.Fatalf("Failed to delete incorrect rule in %s chain due to %s", chain, err.Error())
-			}
-		}
-	}
-
-	for _, handler := range npc.iptablesCmdHandlers {
+	for family, handler := range npc.iptablesCmdHandlers {
 		for builtinChain, customChain := range defaultChains {
 			exists, err := handler.ChainExists("filter", customChain)
 			if err != nil {
@@ -353,13 +324,11 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 				}
 			}
 			args := []string{"-m", "comment", "--comment", "kube-router netpol", "-j", customChain}
-			uuid, err := addUUIDForRuleSpec(builtinChain, &args)
-			if err != nil {
-				klog.Fatalf("Failed to get uuid for rule: %s", err.Error())
-			}
 			klog.V(2).Infof("Ensuring jump to chain %s from %s at position %d", customChain, builtinChain,
 				serviceVIPPosition)
-			ensureRuleAtPosition(handler, builtinChain, args, uuid, serviceVIPPosition)
+			if err := npc.ensureRuleAtPosition(family, builtinChain, serviceVIPPosition, args); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -370,50 +339,47 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 		for _, serviceRange := range npc.ipRanges.ClusterIPRanges(family) {
 			klog.V(2).Infof("Allow traffic to ingress towards Cluster IP Range: %s for family: %s",
 				serviceRange.String(), family)
-			npc.allowTrafficToClusterIPRange(rulePosition[family], &serviceRange,
-				addUUIDForRuleSpec, ensureRuleAtPosition, "allow traffic to primary/secondary cluster IP range")
+			args := []string{"-m", "comment", "--comment", "allow traffic to primary/secondary cluster IP range",
+				"-d", serviceRange.String(), "-j", "RETURN"}
+			if err := npc.ensureRuleAtPosition(family, kubeInputChainName, rulePosition[family], args); err != nil {
+				return err
+			}
 			rulePosition[family]++
 		}
 	}
 
-	for family, handler := range npc.iptablesCmdHandlers {
+	for family := range npc.iptablesCmdHandlers {
 		whitelistTCPNodeports := []string{"-p", "tcp", "-m", "comment", "--comment",
 			"allow LOCAL TCP traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
 			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN"}
-		uuid, err := addUUIDForRuleSpec(kubeInputChainName, &whitelistTCPNodeports)
-		if err != nil {
-			klog.Fatalf("Failed to get uuid for rule: %s", err.Error())
-		}
 		klog.V(2).Infof("Allow TCP traffic to ingress towards node port range: %s for family: %s",
 			npc.serviceNodePortRange, family)
-		ensureRuleAtPosition(handler,
-			kubeInputChainName, whitelistTCPNodeports, uuid, rulePosition[family])
+		if err := npc.ensureRuleAtPosition(
+			family, kubeInputChainName, rulePosition[family], whitelistTCPNodeports); err != nil {
+			return err
+		}
 		rulePosition[family]++
 
 		whitelistUDPNodeports := []string{"-p", "udp", "-m", "comment", "--comment",
 			"allow LOCAL UDP traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
 			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN"}
-		uuid, err = addUUIDForRuleSpec(kubeInputChainName, &whitelistUDPNodeports)
-		if err != nil {
-			klog.Fatalf("Failed to get uuid for rule: %s", err.Error())
-		}
 		klog.V(2).Infof("Allow UDP traffic to ingress towards node port range: %s for family: %s",
 			npc.serviceNodePortRange, family)
-		ensureRuleAtPosition(handler,
-			kubeInputChainName, whitelistUDPNodeports, uuid, rulePosition[family])
+		if err := npc.ensureRuleAtPosition(
+			family, kubeInputChainName, rulePosition[family], whitelistUDPNodeports); err != nil {
+			return err
+		}
 		rulePosition[family]++
 
 		whitelistSCTPNodeports := []string{"-p", "sctp", "-m", "comment", "--comment",
 			"allow LOCAL SCTP traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
 			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN"}
-		uuid, err = addUUIDForRuleSpec(kubeInputChainName, &whitelistSCTPNodeports)
-		if err != nil {
-			klog.Fatalf("Failed to get uuid for rule: %s", err.Error())
-		}
 		klog.V(2).Infof("Allow SCTP traffic to ingress towards node port range: %s for family: %s",
 			npc.serviceNodePortRange, family)
-		ensureRuleAtPosition(handler,
-			kubeInputChainName, whitelistSCTPNodeports, uuid, rulePosition[family])
+		if err := npc.ensureRuleAtPosition(
+			family, kubeInputChainName, rulePosition[family], whitelistSCTPNodeports); err != nil {
+			return err
+		}
 		rulePosition[family]++
 	}
 
@@ -426,32 +392,33 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 			whitelistServiceVips := []string{"-m", "comment", "--comment",
 				"allow traffic to external IP range: " + externalIPRange.String(), "-d", externalIPRange.String(),
 				"-j", "RETURN"}
-			uuid, err := addUUIDForRuleSpec(kubeInputChainName, &whitelistServiceVips)
-			if err != nil {
-				klog.Fatalf("Failed to get uuid for rule: %s", err.Error())
-			}
 			klog.V(2).Infof("Allow traffic to ingress towards External IP Range: %s for family: %s",
 				externalIPRange.String(), family)
-			ensureRuleAtPosition(handler,
-				kubeInputChainName, whitelistServiceVips, uuid, rulePosition[family])
+			if err := npc.ensureRuleAtPosition(
+				family, kubeInputChainName, rulePosition[family], whitelistServiceVips); err != nil {
+				return err
+			}
 			rulePosition[family]++
 		}
 		for _, loadBalancerIPRange := range npc.ipRanges.LoadBalancerIPRanges(family) {
 			whitelistServiceVips := []string{"-m", "comment", "--comment",
 				"allow traffic to load balancer IP range: " + loadBalancerIPRange.String(), "-d", loadBalancerIPRange.String(),
 				"-j", "RETURN"}
-			uuid, err := addUUIDForRuleSpec(kubeInputChainName, &whitelistServiceVips)
-			if err != nil {
-				klog.Fatalf("Failed to get uuid for rule: %s", err.Error())
-			}
 			klog.V(2).Infof("Allow traffic to ingress towards Load Balancer IP Range: %s for family: %s",
 				loadBalancerIPRange.String(), family)
-			ensureRuleAtPosition(handler,
-				kubeInputChainName, whitelistServiceVips, uuid, rulePosition[family])
+			if err := npc.ensureRuleAtPosition(
+				family, kubeInputChainName, rulePosition[family], whitelistServiceVips); err != nil {
+				return err
+			}
 			rulePosition[family]++
 		}
 	}
 	return nil
+}
+
+func inlineAcceptSpec() []string {
+	comment := "\"rule to explicitly ACCEPT traffic that comply to network policies\""
+	return []string{"-m", "comment", "--comment", comment, "-m", "mark", "--mark", "0x20000/0x20000", "-j", "ACCEPT"}
 }
 
 // IMPORTANT: this comment (and the ones flagged "frozen" in ensureTailChainPosition,
@@ -461,12 +428,14 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 func (npc *NetworkPolicyControllerIptables) ensureExplicitAccept() {
 	// for the traffic to/from the local pod's let network policy controller be
 	// authoritative entity to ACCEPT the traffic if it complies to network policies
-	for _, filterTableRules := range npc.filterTableRules {
+	for family, filterTableRules := range npc.filterTableRules {
+		if npc.deferAccept && npc.ensureDeferredAccept(family) {
+			// The built-in chains accept, so drop the inline ACCEPT that an earlier run left in the saved table.
+			dropInlineAccept(filterTableRules)
+			continue
+		}
 		for _, chain := range defaultChains {
-			comment := "\"rule to explicitly ACCEPT traffic that comply to network policies\""
-			args := []string{"-m", "comment", "--comment", comment, "-m", "mark", "--mark", "0x20000/0x20000",
-				"-j", "ACCEPT"}
-			utils.AppendUnique(filterTableRules, chain, args)
+			utils.AppendUnique(filterTableRules, chain, inlineAcceptSpec())
 		}
 	}
 }
@@ -624,8 +593,12 @@ func (npc *NetworkPolicyControllerIptables) populateDefaultTailChain(
 	}
 
 	acceptComment := "accept netpol-ok"
+	acceptTarget := "ACCEPT"
+	if npc.deferAccept {
+		acceptTarget = "RETURN" // the ACCEPT is in the built-in chains, see ensureDeferredAccept
+	}
 	acceptArgs := []string{"-m", "comment", "--comment", acceptComment,
-		"-m", "mark", "--mark", "0x20000/0x20000", "-j", "ACCEPT"}
+		"-m", "mark", "--mark", "0x20000/0x20000", "-j", acceptTarget}
 	if err := iptablesCmdHandler.Append("filter", kubeTailNetpolChain, acceptArgs...); err != nil {
 		klog.Fatalf("failed to add ACCEPT rule to %s due to %s",
 			kubeTailNetpolChain, err.Error())
@@ -1033,6 +1006,10 @@ func (npc *NetworkPolicyControllerIptables) Cleanup() {
 				"error encountered while loading running iptables-restore: %v\n%s", err,
 				npc.filterTableRules[ipFamily].String())
 		}
+	}
+
+	if err = npc.removeDeferredAccept(); err != nil {
+		klog.Errorf("error encountered while removing the deferred ACCEPT rules: %v", err)
 	}
 
 	// Cleanup ipsets
