@@ -30,6 +30,9 @@ type NetworkPolicyControllerIptables struct {
 	iptablesCmdHandlers map[v1core.IPFamily]utils.IPTablesHandler
 	iptablesSaveRestore map[v1core.IPFamily]utils.IPTablesSaveRestorer
 	ipSetHandlers       map[v1core.IPFamily]utils.IPSetHandler
+
+	// deferAcceptRemoved is set once the built-in chain copies of the deferred ACCEPT are gone (flag off)
+	deferAcceptRemoved bool
 }
 
 // Run runs forever till we receive notification on stopCh
@@ -221,6 +224,8 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 		}
 	}
 
+	npc.removeDeferredAcceptOnce()
+
 	err = npc.cleanupStaleIPSets(activePolicyIPSets)
 	if err != nil {
 		return fmt.Errorf("failed to cleanup stale ipsets: %w", err)
@@ -229,17 +234,26 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 	return nil
 }
 
-func (npc *NetworkPolicyControllerIptables) ensureRuleAtPosition(
-	family v1core.IPFamily, chain string, position int, ruleSpec []string,
-) error {
-	const table = "filter"
+// decorateRuleSpec returns a copy of ruleSpec whose comment ends in the rule's id, and the comment's index.
+func decorateRuleSpec(chain string, ruleSpec []string) ([]string, int, error) {
 	commentIndex := slices.Index(ruleSpec, "--comment") + 1
 	if commentIndex == 0 || commentIndex == len(ruleSpec) {
-		return fmt.Errorf("missing comment in rule for %s chain: %v", chain, ruleSpec)
+		return nil, 0, fmt.Errorf("missing comment in rule for %s chain: %v", chain, ruleSpec)
 	}
 	hash := sha256.Sum256([]byte(chain + strings.Join(ruleSpec, "")))
 	ruleSpec = slices.Clone(ruleSpec)
 	ruleSpec[commentIndex] += " - " + base32.StdEncoding.EncodeToString(hash[:])[:16]
+	return ruleSpec, commentIndex, nil
+}
+
+func (npc *NetworkPolicyControllerIptables) ensureRuleAtPosition(
+	family v1core.IPFamily, chain string, position int, ruleSpec []string,
+) error {
+	const table = "filter"
+	ruleSpec, commentIndex, err := decorateRuleSpec(chain, ruleSpec)
+	if err != nil {
+		return err
+	}
 	commentMatch := " --comment " + strconv.Quote(ruleSpec[commentIndex]) + " "
 
 	handler := npc.iptablesCmdHandlers[family]
@@ -402,6 +416,11 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 	return nil
 }
 
+func inlineAcceptSpec() []string {
+	comment := "\"rule to explicitly ACCEPT traffic that comply to network policies\""
+	return []string{"-m", "comment", "--comment", comment, "-m", "mark", "--mark", "0x20000/0x20000", "-j", "ACCEPT"}
+}
+
 // IMPORTANT: this comment (and the ones flagged "frozen" in ensureTailChainPosition,
 // ensureCommonPolicyChain, ensureDefaultNetworkPolicyChain, ensureTopLevelChains) feeds an
 // AppendUnique/Exists check against live iptables, so it is part of the rule's identity: rewording
@@ -409,12 +428,14 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 func (npc *NetworkPolicyControllerIptables) ensureExplicitAccept() {
 	// for the traffic to/from the local pod's let network policy controller be
 	// authoritative entity to ACCEPT the traffic if it complies to network policies
-	for _, filterTableRules := range npc.filterTableRules {
+	for family, filterTableRules := range npc.filterTableRules {
+		if npc.deferAccept && npc.ensureDeferredAccept(family) {
+			// The built-in chains accept, so drop the inline ACCEPT that an earlier run left in the saved table.
+			dropInlineAccept(filterTableRules)
+			continue
+		}
 		for _, chain := range defaultChains {
-			comment := "\"rule to explicitly ACCEPT traffic that comply to network policies\""
-			args := []string{"-m", "comment", "--comment", comment, "-m", "mark", "--mark", "0x20000/0x20000",
-				"-j", "ACCEPT"}
-			utils.AppendUnique(filterTableRules, chain, args)
+			utils.AppendUnique(filterTableRules, chain, inlineAcceptSpec())
 		}
 	}
 }
@@ -572,8 +593,12 @@ func (npc *NetworkPolicyControllerIptables) populateDefaultTailChain(
 	}
 
 	acceptComment := "accept netpol-ok"
+	acceptTarget := "ACCEPT"
+	if npc.deferAccept {
+		acceptTarget = "RETURN" // the ACCEPT is in the built-in chains, see ensureDeferredAccept
+	}
 	acceptArgs := []string{"-m", "comment", "--comment", acceptComment,
-		"-m", "mark", "--mark", "0x20000/0x20000", "-j", "ACCEPT"}
+		"-m", "mark", "--mark", "0x20000/0x20000", "-j", acceptTarget}
 	if err := iptablesCmdHandler.Append("filter", kubeTailNetpolChain, acceptArgs...); err != nil {
 		klog.Fatalf("failed to add ACCEPT rule to %s due to %s",
 			kubeTailNetpolChain, err.Error())
@@ -981,6 +1006,10 @@ func (npc *NetworkPolicyControllerIptables) Cleanup() {
 				"error encountered while loading running iptables-restore: %v\n%s", err,
 				npc.filterTableRules[ipFamily].String())
 		}
+	}
+
+	if err = npc.removeDeferredAccept(); err != nil {
+		klog.Errorf("error encountered while removing the deferred ACCEPT rules: %v", err)
 	}
 
 	// Cleanup ipsets
