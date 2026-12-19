@@ -4,16 +4,21 @@ package netpol
 
 import (
 	"fmt"
+	"net"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/coreos/go-iptables/iptables"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -79,6 +84,7 @@ var tDeferFlows = []struct {
 	{"toggle", tFlowToggle},
 	{"counterexample", tFlowCounterexample},
 	{"default-deny", tFlowDefaultDeny},
+	{"host-default-deny", tFlowHostDefaultDeny},
 }
 
 // TestPrivilegedDeferAccept runs tDeferFlows against the kernel, for both backends and IP families.
@@ -205,6 +211,64 @@ func tFlowCounterexample(f *tDeferFixture) {
 	}
 }
 
+// tFlowHostDefaultDeny sends UDP through both built-ins on the namespace's loopback interface.
+// Simulate the policy verdict at each hook so the test doesn't depend on loopback retaining the mark.
+func tFlowHostDefaultDeny(f *tDeferFixture) {
+	t := f.t
+	lo, err := netlink.LinkByName("lo")
+	require.NoError(t, err)
+	require.NoError(t, netlink.LinkSetUp(lo))
+	network, ip := "udp4", net.IPv4(127, 0, 0, 1)
+	if f.family == v1.IPv6Protocol {
+		network, ip = "udp6", net.IPv6loopback
+	}
+	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: ip})
+	require.NoError(t, err)
+	defer conn.Close()
+	dst := conn.LocalAddr().(*net.UDPAddr)
+
+	f.seed(nil)
+	for _, chain := range []string{"OUTPUT", "INPUT"} {
+		require.NoError(t, f.ipt.ChangePolicy("filter", chain, "DROP"))
+	}
+	f.sync(f.start(nil, true, false))
+	f.assertPlaced()
+
+	// A local OUTPUT drop is reported synchronously to the sender.
+	_, err = conn.WriteToUDP([]byte("unmarked"), dst)
+	require.ErrorIs(t, err, syscall.EPERM)
+	for _, chain := range []string{"OUTPUT", "INPUT"} {
+		require.NoError(t, f.ipt.Append("mangle", chain,
+			"-p", "udp", "-j", "MARK", "--set-xmark", "0x20000/0x20000"))
+	}
+	f.checkLoopbackUDP(conn, dst, true)
+
+	// Clear the verdict on ingress only. OUTPUT must still succeed.
+	require.NoError(t, f.ipt.Replace("mangle", "INPUT", 1,
+		"-p", "udp", "-j", "MARK", "--set-xmark", "0/0x20000"))
+	f.checkLoopbackUDP(conn, dst, false)
+
+	// kube-proxy must still be able to veto marked traffic before the deferred ACCEPT.
+	require.NoError(t, f.ipt.Append("filter", "KUBE-SERVICES", "-p", "udp", "-j", "DROP"))
+	_, err = conn.WriteToUDP([]byte("proxy"), dst)
+	require.ErrorIs(t, err, syscall.EPERM)
+}
+
+func (f *tDeferFixture) checkLoopbackUDP(conn *net.UDPConn, dst *net.UDPAddr, deliver bool) {
+	f.t.Helper()
+	_, err := conn.WriteToUDP([]byte("probe"), dst)
+	require.NoError(f.t, err)
+	require.NoError(f.t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	var buf [32]byte
+	n, err := conn.Read(buf[:])
+	if !deliver {
+		require.ErrorIs(f.t, err, os.ErrDeadlineExceeded)
+		return
+	}
+	require.NoError(f.t, err)
+	require.Equal(f.t, "probe", string(buf[:n]))
+}
+
 // tFlowDefaultDeny covers the tail chain with --netpol-default-deny: marked packets return before the deny rules.
 func tFlowDefaultDeny(f *tDeferFixture) {
 	f.requireIPSet()
@@ -212,7 +276,7 @@ func tFlowDefaultDeny(f *tDeferFixture) {
 	npc := f.start(nil, true, true)
 	f.sync(npc)
 
-	f.assertPlaced()
+	f.assertChainPlacement()
 	cidr := tDeferPodCIDRs[f.family]
 	ipSet := npc.ipSetHandlers[f.family].Name(kubeLocalPodsIPSetName)
 	wantTail := [][]string{
@@ -420,6 +484,18 @@ func (f *tDeferFixture) assertLabels(chain string, want []string) {
 // assertPlaced checks a sync with the flag: ACCEPT in the built-in chains, none in kube-router's, tail chain returning.
 func (f *tDeferFixture) assertPlaced() {
 	f.t.Helper()
+	f.assertChainPlacement()
+	tail := f.rules(kubeTailNetpolChain)
+	if assert.NotEmpty(f.t, tail, "rules in %s", kubeTailNetpolChain) {
+		assert.Contains(f.t, tail[0], "--mark 0x20000/0x20000", "first rule of %s", kubeTailNetpolChain)
+		assert.Equal(f.t, "RETURN", tLabel(tail[0]), "target of the mark rule in %s", kubeTailNetpolChain)
+	}
+}
+
+// With default-deny enabled, local pod checks precede the mark rule in the tail chain.
+// Check the shared placement here and leave the tail order to each flow.
+func (f *tDeferFixture) assertChainPlacement() {
+	f.t.Helper()
 	for _, chain := range tBuiltinChains {
 		f.assertLabels(chain.name, chain.placed)
 		rules := f.rules(chain.name)
@@ -433,11 +509,6 @@ func (f *tDeferFixture) assertPlaced() {
 		if assert.NotEmpty(f.t, labels, "rules in %s", defaultChains[chain.name]) {
 			assert.Equal(f.t, kubeTailNetpolChain, labels[len(labels)-1], "last rule of %s", defaultChains[chain.name])
 		}
-	}
-	tail := f.rules(kubeTailNetpolChain)
-	if assert.NotEmpty(f.t, tail, "rules in %s", kubeTailNetpolChain) {
-		assert.Contains(f.t, tail[0], "--mark 0x20000/0x20000", "first rule of %s", kubeTailNetpolChain)
-		assert.Equal(f.t, "RETURN", tLabel(tail[0]), "target of the mark rule in %s", kubeTailNetpolChain)
 	}
 }
 
