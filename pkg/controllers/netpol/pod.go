@@ -5,6 +5,7 @@ import (
 	"unicode"
 
 	api "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 )
@@ -46,10 +47,9 @@ func (npc *NetworkPolicyControllerBase) newPodEventHandler() cache.ResourceEvent
 				return
 			}
 
-			// We don't check isNetPolActionable here, because if it is transitioning in or out of the actionable state
-			// we want to run the full sync so that it can be added or removed from the existing network policy of the
-			// host. For the network policies, we are only interested in some changes, most pod changes aren't relevant
-			// to network policy
+			// For the network policies, we are only interested in some changes, most pod changes aren't relevant
+			// to network policy. isPodUpdateNetPolRelevant passes a pod that is transitioning in or out of the
+			// actionable state, so that the full sync adds it to or removes it from the network policy of the host.
 			if isPodUpdateNetPolRelevant(oldPodObj, newPodObj) {
 				npc.OnPodUpdate(newObj)
 			}
@@ -81,6 +81,12 @@ func (npc *NetworkPolicyControllerBase) handlePodDelete(obj any) {
 			return
 		}
 	}
+	// The delete of a pod whose last state in the informer was not actionable needs no sync of its own: either the
+	// pod never was actionable and no sync programmed it, or the update that took it out of the actionable state
+	// already requested a full sync, and a sync that starts after that update reads the pod as not actionable.
+	if !isNetPolActionable(pod) {
+		return
+	}
 	klog.V(2).Infof("Received pod: %s/%s delete event", pod.Namespace, pod.Name)
 
 	npc.RequestFullSync()
@@ -90,7 +96,7 @@ func (npc *NetworkPolicyControllerBase) handlePodDelete(obj any) {
 // pod. Returns the active pod-firewall chain names (for stale-rule cleanup) and a per-family map of pod IPs
 // whose chain was programmed this sync (consumed by populateProtectedPodsIPSet).
 func (npc *NetworkPolicyControllerBase) syncPodFirewallChains(networkPoliciesInfo []networkPolicyInfo,
-	version string) (map[string]bool, map[api.IPFamily][]string) {
+	version string, pods *podSnapshot) (map[string]bool, map[api.IPFamily][]string) {
 
 	activePodFwChains := make(map[string]bool)
 	activePodIPs := make(map[api.IPFamily][]string)
@@ -126,7 +132,7 @@ func (npc *NetworkPolicyControllerBase) syncPodFirewallChains(networkPoliciesInf
 	// loop through the pods running on the node
 	allLocalPods := make(map[string]podInfo)
 	for _, nodeIP := range npc.krNode.GetNodeIPAddrs() {
-		npc.getLocalPods(allLocalPods, nodeIP.String())
+		npc.getLocalPods(allLocalPods, nodeIP.String(), pods)
 	}
 	for _, pod := range allLocalPods {
 
@@ -321,9 +327,45 @@ func (npc *NetworkPolicyControllerBase) interceptPodOutboundTraffic(pod podInfo,
 	}
 }
 
-func (npc *NetworkPolicyControllerBase) getLocalPods(localPods map[string]podInfo, nodeIP string) {
-	for _, obj := range npc.podLister.List() {
-		pod := obj.(*api.Pod)
+// podSnapshot is the informer's pods as of one instant. A fullPolicySync takes one and passes it to everything that
+// reads pods (policy targets, peers, local pods): read live, a pod that gets its IP mid-sync lands in only some of
+// the policies that select it, or in the local pods and in no policy.
+type podSnapshot struct {
+	all         []*api.Pod
+	byNamespace map[string][]*api.Pod
+}
+
+func newPodSnapshot(live cache.Indexer) *podSnapshot {
+	objs := live.List()
+	snapshot := &podSnapshot{all: make([]*api.Pod, 0, len(objs)), byNamespace: make(map[string][]*api.Pod)}
+	for _, obj := range objs {
+		if pod, ok := obj.(*api.Pod); ok {
+			snapshot.all = append(snapshot.all, pod)
+			snapshot.byNamespace[pod.Namespace] = append(snapshot.byNamespace[pod.Namespace], pod)
+		}
+	}
+	return snapshot
+}
+
+// byNamespaceAndLabels returns the pods of namespace that selector matches; api.NamespaceAll selects from every
+// namespace.
+func (s *podSnapshot) byNamespaceAndLabels(namespace string, selector labels.Selector) []*api.Pod {
+	candidates := s.byNamespace[namespace]
+	if namespace == api.NamespaceAll {
+		candidates = s.all
+	}
+	var matching []*api.Pod
+	for _, pod := range candidates {
+		if selector.Matches(labels.Set(pod.Labels)) {
+			matching = append(matching, pod)
+		}
+	}
+	return matching
+}
+
+func (npc *NetworkPolicyControllerBase) getLocalPods(localPods map[string]podInfo, nodeIP string,
+	pods *podSnapshot) {
+	for _, pod := range pods.all {
 		// ignore the pods running on the different node and pods that are not actionable
 		if strings.Compare(pod.Status.HostIP, nodeIP) != 0 || !isNetPolActionable(pod) {
 			continue

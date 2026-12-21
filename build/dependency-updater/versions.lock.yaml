@@ -15,3 +15,10 @@ constraints:
     constraint: "~3.24"
   gobgp:
     constraint: "~v4"
+  # Only kops patches float, because a new minor can need different permissions in the CI account
+  kops:
+    constraint: "~1.36"
+  # kops only supports Kubernetes up to its own minor, so both caps move together, and bumping them is a deliberate
+  # change (a dispatch run, plus rechecking the CI account's permissions)
+  kubernetes:
+    constraint: "~1.36"

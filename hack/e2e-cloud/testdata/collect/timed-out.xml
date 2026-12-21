@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+  <testsuites tests="8" disabled="2" errors="2" failures="0" time="3600.02">
+      <testsuite name="Kubernetes e2e suite" package="/e2e/kubernetes/test/bin" tests="8" disabled="0" skipped="2" errors="2" failures="0" time="3600.02" timestamp="2026-11-20T10:00:03">
+          <properties>
+              <property name="SuiteSucceeded" value="false"></property>
+              <property name="SuiteHasProgrammaticFocus" value="false"></property>
+              <property name="SpecialSuiteFailureReason" value="Suite Timeout Elapsed"></property>
+              <property name="RandomSeed" value="1763632803"></property>
+              <property name="ParallelTotal" value="2"></property>
+          </properties>
+          <testcase name="[SynchronizedBeforeSuite]" classname="Kubernetes e2e suite" status="passed" time="8.12"></testcase>
+          <testcase name="[SynchronizedBeforeSuite]" classname="Kubernetes e2e suite" status="passed" time="1.03"></testcase>
+          <testcase name="[SynchronizedAfterSuite]" classname="Kubernetes e2e suite" status="interrupted" time="30.01">
+              <error message="" type="interrupted">[INTERRUPTED] Interrupted by Timeout&#xA;In [SynchronizedAfterSuite] at: k8s.io/kubernetes/test/e2e/e2e.go:82 @ 11/20/26 11:00:03.198&#xA;</error>
+          </testcase>
+          <testcase name="[SynchronizedAfterSuite]" classname="Kubernetes e2e suite" status="passed" time="0.02"></testcase>
+          <testcase name="[It] [sig-network] DNS should provide DNS for the cluster [Conformance]" classname="Kubernetes e2e suite" status="passed" time="14.53"></testcase>
+          <testcase name="[It] [sig-network] Services should serve a basic endpoint from pods [Conformance]" classname="Kubernetes e2e suite" status="interrupted" time="3412.9">
+              <error message="" type="interrupted">[INTERRUPTED] Interrupted by Timeout&#xA;In [It] at: k8s.io/kubernetes/test/e2e/network/service.go:790 @ 11/20/26 10:59:33.187&#xA;</error>
+          </testcase>
+          <testcase name="[It] [sig-network] Services should serve multiport endpoints from pods [Conformance]" classname="Kubernetes e2e suite" status="skipped" time="0">
+              <skipped message="skipped"></skipped>
+          </testcase>
+          <testcase name="[It] [sig-network] [Feature:IPv6DualStack] should have ipv4 and ipv6 internal node ip" classname="Kubernetes e2e suite" status="skipped" time="0">
+              <skipped message="skipped"></skipped>
+          </testcase>
+      </testsuite>
+  </testsuites>

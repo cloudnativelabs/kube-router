@@ -42,6 +42,67 @@ func TestMatchesConstraint(t *testing.T) {
 	}
 }
 
+// TestPickLatestRelease uses the shapes the kops and Kubernetes release lists really have: GitHub doesn't list them in
+// version order, since patches for older minors come out alongside new releases
+func TestPickLatestRelease(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		releases   []registry.Release
+		constraint string
+		want       string
+		wantErr    bool
+	}{
+		{
+			name: "highest version wins over list order",
+			releases: []registry.Release{
+				{TagName: "v1.35.2"}, {TagName: "v1.36.0"}, {TagName: "v1.36.0-beta.1", Prerelease: true},
+			},
+			want: "v1.36.0",
+		},
+		{
+			name: "pre-releases and drafts are skipped",
+			releases: []registry.Release{
+				{TagName: "v1.38.0-beta.0", Prerelease: true}, {TagName: "v1.38.0", Draft: true}, {TagName: "v1.37.3"},
+			},
+			want: "v1.37.3",
+		},
+		{
+			name: "constraint caps the minor and patches compare as numbers",
+			releases: []registry.Release{
+				{TagName: "v1.37.3"}, {TagName: "v1.36.9"}, {TagName: "v1.36.10"}, {TagName: "v1.35.11"},
+			},
+			constraint: "~1.36",
+			want:       "v1.36.10",
+		},
+		{
+			name:       "nothing satisfies the constraint",
+			releases:   []registry.Release{{TagName: "v1.37.3"}, {TagName: "v1.36.0-rc.0", Prerelease: true}},
+			constraint: "~1.36",
+			wantErr:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := registry.PickLatestRelease(tt.releases, tt.constraint)
+			if tt.wantErr {
+				if err == nil {
+					t.Errorf("PickLatestRelease = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("PickLatestRelease: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("PickLatestRelease = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSemverGreater(t *testing.T) {
 	t.Parallel()
 	// TagGreater is exported for use by updater.

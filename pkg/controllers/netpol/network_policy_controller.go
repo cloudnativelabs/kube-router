@@ -68,7 +68,7 @@ type NetworkPolicyController interface {
 	ensureDefaultNetworkPolicyChain()
 	ensureCommonPolicyChain()
 
-	buildNetworkPoliciesInfo() ([]networkPolicyInfo, error)
+	buildNetworkPoliciesInfo(pods *podSnapshot) ([]networkPolicyInfo, error)
 	syncNetworkPolicyChains(networkPoliciesInfo []networkPolicyInfo,
 		version string) (map[string]bool, map[string]bool, error)
 
