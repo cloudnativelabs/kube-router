@@ -51,12 +51,21 @@ func CloseCloserDisregardError(handler io.Closer) {
 	_ = handler.Close()
 }
 
+// JoinHostPort builds a "host:port" listen address from a user supplied address and port. The address may be an
+// IPv4 address, a bare IPv6 address (::1), an already bracketed IPv6 address ([::1]) or empty (all interfaces).
+func JoinHostPort(addr string, port uint16) string {
+	if len(addr) > 1 && addr[0] == '[' && addr[len(addr)-1] == ']' {
+		addr = addr[1 : len(addr)-1]
+	}
+	return net.JoinHostPort(addr, strconv.Itoa(int(port)))
+}
+
 // TCPAddressBindable checks to see if an IP/port is bindable by attempting to open a listener then closing it
 // returns nil if successful
 func TCPAddressBindable(addr string, port uint16) error {
 	ctx, cancel := context.WithTimeout(context.Background(), maxListenTestTimeout)
 	defer cancel()
-	endpoint := addr + ":" + strconv.Itoa(int(port))
+	endpoint := JoinHostPort(addr, port)
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp", endpoint)
 	if err != nil {
