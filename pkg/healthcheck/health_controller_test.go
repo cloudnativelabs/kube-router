@@ -1,12 +1,18 @@
 package healthcheck
 
 import (
+	"context"
 	"errors"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const testSyncPeriod = 10 * time.Second
@@ -285,6 +291,67 @@ func Test_RunSync(t *testing.T) {
 				assert.Equal(t, NetworkPolicyController, beat.Component,
 					"every beat should be attributed to the component that ran the sync")
 			}
+		})
+	}
+}
+
+// freeTCPPort asks the kernel for a free port on the given IP and releases it again. It reports false
+// when the IP can't be bound at all, which is how a host without an IPv6 loopback shows up
+func freeTCPPort(t *testing.T, ip string) (uint16, bool) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = ln.Close() }()
+	return uint16(ln.Addr().(*net.TCPAddr).Port), true //nolint:gosec // port always fits in uint16
+}
+
+// Test_RunServerListensOnConfiguredAddress makes sure the health endpoint is actually reachable for
+// every address form accepted by --health-addr, including bare and bracketed IPv6 addresses
+func Test_RunServerListensOnConfiguredAddress(t *testing.T) {
+	tests := []struct {
+		name     string
+		addr     string
+		listenIP string
+	}{
+		{name: "IPv4", addr: "127.0.0.1", listenIP: "127.0.0.1"},
+		{name: "bare IPv6", addr: "::1", listenIP: "::1"},
+		{name: "bracketed IPv6", addr: "[::1]", listenIP: "::1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			port, ok := freeTCPPort(t, tt.listenIP)
+			if !ok {
+				t.Skipf("%s not available on this host", tt.listenIP)
+			}
+
+			hc := newTestHealthController(t)
+			// The helper has already copied the address and port out of the config, and RunServer
+			// reads the address from the controller but the port check from the config, so set both
+			hc.Config.HealthAddr, hc.HealthAddr = tt.addr, tt.addr
+			hc.Config.HealthPort, hc.HealthPort = port, port
+
+			stopCh := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go hc.RunServer(stopCh, &wg)
+			defer func() {
+				close(stopCh)
+				wg.Wait()
+			}()
+
+			url := "http://" + net.JoinHostPort(tt.listenIP, strconv.Itoa(int(port))) + "/healthz"
+			client := &http.Client{Timeout: time.Second}
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+				require.NoError(c, err)
+				resp, err := client.Do(req)
+				require.NoError(c, err)
+				_ = resp.Body.Close()
+				assert.Equal(c, http.StatusOK, resp.StatusCode)
+			}, 3*time.Second, 50*time.Millisecond, "health server never became reachable at %s", url)
 		})
 	}
 }
