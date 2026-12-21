@@ -2,13 +2,13 @@ package healthcheck
 
 import (
 	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
 	"context"
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	"k8s.io/klog/v2"
 )
 
@@ -237,7 +237,7 @@ func (hc *HealthController) RunServer(stopCh <-chan struct{}, wg *sync.WaitGroup
 	mux := http.NewServeMux()
 
 	srv := &http.Server{
-		Addr:              hc.HealthAddr + ":" + strconv.Itoa(int(hc.HealthPort)),
+		Addr:              utils.JoinHostPort(hc.HealthAddr, hc.HealthPort),
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
