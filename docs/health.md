@@ -17,6 +17,11 @@ out any missed heartbeats to STDERR of kube-router
 If a controller does not send a heartbeat within its sync period, plus the startup lead time learned from its first
 heartbeat, plus a 1.5 second grace window, the component will be flagged as unhealthy.
 
+The route syncer is the exception during startup, since it only starts once the route controller has finished its setup.
+On AWS that includes an EC2 call per node, so it can take a while on a bigger cluster. The route syncer sends its first
+heartbeat as soon as it starts and is only checked from then on, while the route controller's own deadline covers the
+setup before it.
+
 If any of the running components is failing the whole kube-router state will be marked as failed in the /healthz
 endpoint
 

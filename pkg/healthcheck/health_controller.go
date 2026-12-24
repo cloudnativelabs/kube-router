@@ -200,7 +200,9 @@ func (hc *HealthController) CheckHealth() bool {
 			klog.Error("Network Routing Controller heartbeat missed")
 			health = false
 		}
-		if time.Since(hc.Status.RouteSyncControllerAlive) >
+		// The first beat sets the TTL. Until then the routes controller is still in its setup, which can
+		// outlast this window (on AWS it makes an EC2 call per node), and its own check above covers that
+		if hc.Status.RouteSyncControllerAliveTTL != 0 && time.Since(hc.Status.RouteSyncControllerAlive) >
 			hc.Config.InjectedRoutesSyncPeriod+hc.Status.RouteSyncControllerAliveTTL+graceTime {
 			klog.Error("Routes Sync Controller heartbeat missed")
 			health = false
