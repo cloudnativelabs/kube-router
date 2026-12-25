@@ -33,6 +33,8 @@ func newTestHealthController(t *testing.T) *HealthController {
 		t.Fatalf("failed to create health controller: %v", err)
 	}
 	hc.SetAlive()
+	// The route syncer's clock only starts with its first beat
+	hc.HandleHeartbeat(&ControllerHeartbeat{Component: RouteSyncController, LastHeartBeat: time.Now()})
 
 	return hc
 }
@@ -82,6 +84,39 @@ func Test_CheckHealthStaleness(t *testing.T) {
 			assert.False(t, hc.CheckHealth(), "a heartbeat past the staleness window should mark kube-router unhealthy")
 		})
 	}
+}
+
+// Test_CheckHealthBeforeRouteSyncStarts covers setup that outlasts the route syncer's window, like
+// the per-node EC2 calls the routes controller makes on AWS before it starts the route syncer
+func Test_CheckHealthBeforeRouteSyncStarts(t *testing.T) {
+	newStartingHealthController := func(t *testing.T, setup time.Duration) *HealthController {
+		t.Helper()
+		hc := newTestHealthController(t)
+		hc.Config.RoutesSyncPeriod = 5 * testSyncPeriod
+		hc.Status.RouteSyncControllerAliveTTL = 0
+		hc.Status.RouteSyncControllerAlive = time.Now().Add(-setup)
+		hc.Status.NetworkRoutingControllerAlive = time.Now().Add(-setup)
+		return hc
+	}
+
+	t.Run("slow setup stays healthy", func(t *testing.T) {
+		hc := newStartingHealthController(t, 3*testSyncPeriod)
+		assert.True(t, hc.CheckHealth(), "a route syncer that hasn't started yet should not affect health")
+	})
+
+	t.Run("hung setup goes unhealthy", func(t *testing.T) {
+		hc := newStartingHealthController(t, 6*testSyncPeriod)
+		assert.False(t, hc.CheckHealth(), "the routes controller's window should still catch a hung setup")
+	})
+
+	t.Run("a route syncer that stops after its first beat goes unhealthy", func(t *testing.T) {
+		hc := newStartingHealthController(t, testSyncPeriod)
+		hc.HandleHeartbeat(&ControllerHeartbeat{Component: RouteSyncController, LastHeartBeat: time.Now()})
+		assert.True(t, hc.CheckHealth(), "the first beat should leave kube-router healthy")
+
+		hc.Status.RouteSyncControllerAlive = time.Now().Add(-3 * testSyncPeriod)
+		assert.False(t, hc.CheckHealth(), "the first beat should start the route syncer's staleness window")
+	})
 }
 
 // Test_CheckHealthIgnoresDisabledControllers guards against reporting unhealthy for a loop the

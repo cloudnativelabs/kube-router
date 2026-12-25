@@ -198,6 +198,27 @@ func Test_routeSyncer_run(t *testing.T) {
 	})
 }
 
+// Test_routeSyncerBeatsOnStart guards against the first beat waiting out a whole sync period, which
+// left it later than the health check allows whenever kube-router's setup ran long
+func Test_routeSyncerBeatsOnStart(t *testing.T) {
+	syncer := NewRouteSyncer(time.Hour, false)
+	healthChan := make(chan *healthcheck.ControllerHeartbeat, 1)
+	stopCh := make(chan struct{})
+	wg := sync.WaitGroup{}
+
+	syncer.Run(healthChan, stopCh, &wg)
+	defer wg.Wait()
+	defer close(stopCh)
+
+	select {
+	case beat := <-healthChan:
+		assert.Equal(t, healthcheck.RouteSyncController, beat.Component,
+			"the heartbeat should be attributed to the route sync controller")
+	case <-time.After(time.Second):
+		t.Fatal("the route syncer should send a heartbeat as soon as it starts")
+	}
+}
+
 // Test_routeSyncerHeartbeat covers the reversal here, since we used to withhold the beat on a
 // failed route replace and restart kube-router over a problem a restart could never fix
 func Test_routeSyncerHeartbeat(t *testing.T) {
@@ -239,14 +260,15 @@ func Test_routeSyncerHeartbeat(t *testing.T) {
 
 			syncer.Run(healthChan, stopCh, &wg)
 
-			// One beat at iteration start and one at iteration end, both regardless of the outcome
-			for _, when := range []string{"start", "end"} {
+			// One beat when the loop starts, then one at iteration start and one at iteration end, both
+			// regardless of the outcome
+			for _, when := range []string{"loop start", "iteration start", "iteration end"} {
 				select {
 				case beat := <-healthChan:
 					assert.Equal(t, healthcheck.RouteSyncController, beat.Component,
 						"the heartbeat should be attributed to the route sync controller")
 				case <-time.After(time.Second):
-					t.Fatalf("the route syncer must send a heartbeat at iteration %s regardless of "+
+					t.Fatalf("the route syncer must send a heartbeat at %s regardless of "+
 						"whether the sync succeeded", when)
 				}
 			}

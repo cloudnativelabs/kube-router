@@ -94,6 +94,8 @@ func (rs *RouteSync) Run(healthChan chan<- *healthcheck.ControllerHeartbeat, sto
 		defer wg.Done()
 		t := time.NewTicker(rs.injectedRoutesSyncPeriod)
 		defer t.Stop()
+		// The first tick is a whole sync period away, so we beat now to start the health check's clock
+		healthcheck.SendHeartBeat(healthChan, healthcheck.RouteSyncController)
 		for {
 			select {
 			case <-t.C:

@@ -597,6 +597,10 @@ kops_kubetest2() {
         # more spot capacity to draw on, and their 8 GiB is plenty, since a worker peaks at about 1 GiB in use.
         --node-count="${WORKERS}"
         --node-size="m7i.xlarge,m6i.xlarge,m5.xlarge,c7i.xlarge,c6i.xlarge,c5.xlarge"
+        # One IP for the API's load balancer, in the control plane's zone. With one per zone, a NAT in front of us (like
+        # the GitHub runners') can use the same source port for two of them, and since they all forward to the one
+        # control plane node with our address preserved, it takes both for one connection and resets the older.
+        --set="spec.api.loadBalancer.subnets[0].name=${KOPS_ZONES%%,*}"
     )
     if [[ -n "${KOPS_PERMISSIONS_BOUNDARY}" ]]; then
         create_args+=(--set="spec.iam.permissionsBoundary=${KOPS_PERMISSIONS_BOUNDARY}")
