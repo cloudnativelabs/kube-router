@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	gobgpapi "github.com/osrg/gobgp/v4/api"
@@ -4392,4 +4393,28 @@ func checkDefinedSet(t *testing.T, nrc *NetworkRoutingController, name string,
 		t.Logf("actual %s defined set: %+v", name, actual)
 		t.Errorf("unexpected %s defined set contents", name)
 	}
+}
+
+// Test_addServiceVIPsDefinedSetKeepsSetsWhenVIPsUnknown checks that a failure to list the service VIPs is returned,
+// instead of being treated as "no VIPs", which would delete every prefix from the service VIP defined sets.
+func Test_addServiceVIPsDefinedSetKeepsSetsWhenVIPsUnknown(t *testing.T) {
+	svcLister := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	err := svcLister.Add(&v1core.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc-1", Namespace: "default"},
+		Spec:       v1core.ServiceSpec{Type: ClusterIPST, ClusterIP: "10.0.0.1"},
+	})
+	assert.NoError(t, err)
+
+	nrc := &NetworkRoutingController{
+		advertiseClusterIP: true,
+		svcLister:          svcLister,
+		// Without the service-name index, looking up the service's endpoints fails, so getVIPs fails.
+		epSliceLister: cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}),
+		krNode: &utils.LocalKRNode{
+			KRNode: utils.KRNode{NodeName: "node-1", PrimaryIP: net.ParseIP(testNodeIPv4)},
+		},
+	}
+
+	err = nrc.addServiceVIPsDefinedSet()
+	assert.ErrorContains(t, err, "failed to get service VIPs")
 }

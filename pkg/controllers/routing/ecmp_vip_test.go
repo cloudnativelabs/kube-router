@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	v1core "k8s.io/api/core/v1"
@@ -1367,4 +1370,52 @@ func Test_getLoadBalancerIPsWithFilter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Test_getVIPsServiceWithoutEndpointSlices covers services that have no EndpointSlice at all: a service without a
+// selector and no manually managed slices, or a service whose slices the controller has not created yet. Such a
+// service has no local endpoints; it must not make getVIPs fail, which used to stop all VIP advertisement.
+func Test_getVIPsServiceWithoutEndpointSlices(t *testing.T) {
+	nrc := &NetworkRoutingController{
+		advertiseClusterIP: true,
+		krNode: &utils.LocalKRNode{
+			KRNode: utils.KRNode{
+				NodeName:      "node-1",
+				PrimaryIP:     net.ParseIP(testNodeIPv4),
+				NodeIPv4Addrs: map[v1core.NodeAddressType][]net.IP{v1core.NodeInternalIP: {net.ParseIP(testNodeIPv4)}},
+			},
+		},
+	}
+	clientset := fake.NewSimpleClientset()
+	startInformersForRoutes(t, nrc, clientset)
+
+	clusterIPService := func(name, ip string, policy *v1core.ServiceInternalTrafficPolicy) *v1core.Service {
+		return &v1core.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       v1core.ServiceSpec{Type: ClusterIPST, ClusterIP: ip, InternalTrafficPolicy: policy},
+		}
+	}
+	services := []*v1core.Service{
+		clusterIPService("with-slice", "10.0.0.1", &testClusterIntTrafPol),
+		clusterIPService("no-slice-local", "10.0.0.2", &testLocalIntTrafPol),
+		clusterIPService("no-slice-cluster", "10.0.0.3", &testClusterIntTrafPol),
+	}
+	require.NoError(t, createServices(clientset, services))
+	require.NoError(t, createEndpointSlices(clientset, []*discoveryv1.EndpointSlice{{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "with-slice",
+			Namespace: "default",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "with-slice"},
+		},
+		Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"172.20.1.1"}, NodeName: new("node-2")}},
+	}}))
+
+	require.Eventually(t, func() bool {
+		return len(nrc.svcLister.List()) == len(services) && len(nrc.epSliceLister.List()) == 1
+	}, 10*time.Second, 50*time.Millisecond)
+
+	toAdvertise, toWithdraw, err := nrc.getVIPs()
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"10.0.0.1", "10.0.0.3"}, toAdvertise)
+	assert.ElementsMatch(t, []string{"10.0.0.2"}, toWithdraw)
 }
