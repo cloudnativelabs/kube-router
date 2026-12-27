@@ -306,10 +306,12 @@ func (lbc *LoadBalancerController) canAllocate(svc v1core.Service) error {
 	canV4 := lbc.ipv4Ranges.Len() != 0
 	canV6 := lbc.ipv6Ranges.Len() != 0
 	requireDual := (svc.Spec.IPFamilyPolicy != nil && *svc.Spec.IPFamilyPolicy == v1core.IPFamilyPolicyRequireDualStack)
-	if requireDual && !canV4 {
+	// A family that already has an ingress IP doesn't need a range, because we won't allocate for it
+	have4, have6 := getCurrentIngressFamilies(&svc)
+	if requireDual && !have4 && !canV4 {
 		return errors.New("IPv4 address required, but no IPv4 ranges available")
 	}
-	if requireDual && !canV6 {
+	if requireDual && !have6 && !canV6 {
 		return errors.New("IPv6 address required, but no IPv6 ranges available")
 	}
 
@@ -538,7 +540,8 @@ func (lbc *LoadBalancerController) allocateService(svc *v1core.Service) error {
 	if ipv4 == nil && ipv6 == nil {
 		return fmt.Errorf("unable to allocate address: %w", errors.Join(errs...))
 	}
-	if (ipv4 == nil || ipv6 == nil) && requireDual {
+	// A nil IP isn't enough to fail here, because we don't allocate for a family that already has an ingress IP
+	if requireDual && len(errs) > 0 {
 		return fmt.Errorf("unable to allocate dual-stack addresses: %w", errors.Join(errs...))
 	}
 

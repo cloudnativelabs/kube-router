@@ -11,6 +11,7 @@ import (
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
+	"github.com/stretchr/testify/assert"
 	v1core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -505,6 +506,43 @@ func TestCanAllocate(t *testing.T) {
 	}
 }
 
+func TestCanAllocateRequireDualStackWithExistingIngress(t *testing.T) {
+	tests := []struct {
+		name     string
+		existing string
+		ipRange  string
+		wantErr  string
+	}{
+		{name: "has IPv4, only an IPv6 range", existing: "10.0.0.1", ipRange: "fd00::1/128"},
+		{name: "has IPv6, only an IPv4 range", existing: "fd00::1", ipRange: "10.0.0.1/32"},
+		{
+			name:     "missing family has no range",
+			existing: "10.0.0.1",
+			ipRange:  "10.0.0.0/29",
+			wantErr:  "IPv6 address required, but no IPv6 ranges available",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			svc := makeTestService()
+			policy := v1core.IPFamilyPolicyRequireDualStack
+			svc.Spec.IPFamilyPolicy = &policy
+			appendIngressIP(&svc, net.ParseIP(tt.existing))
+			ir4, ir6 := makeIPRanges(tt.ipRange)
+			lbc := &LoadBalancerController{ipv4Ranges: ir4, ipv6Ranges: ir6}
+
+			err := lbc.canAllocate(svc)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestGetIPsFromService(t *testing.T) {
 	svc := makeTestService()
 	ir4, ir6 := makeIPRanges("127.127.127.127/32", "ffff::/32")
@@ -935,6 +973,84 @@ func TestAllocateServiceQueuedTwiceKeepsOneAddress(t *testing.T) {
 	if len(pending) != 1 || pending[0].String() != got.Status.LoadBalancer.Ingress[0].IP {
 		t.Fatalf("expected only the assigned address %s to stay reserved, got %v",
 			got.Status.LoadBalancer.Ingress[0].IP, pending)
+	}
+}
+
+func TestAllocateServiceUpgradeToRequireDualStack(t *testing.T) {
+	const ip4, ip6 = "10.0.0.1", "fd00::1"
+	tests := []struct {
+		name        string
+		existing    string
+		takenIP     string // held by another service
+		wantIngress []string
+		wantErr     string
+	}{
+		{
+			name:        "IPv4 to dual",
+			existing:    ip4,
+			wantIngress: []string{ip4, ip6},
+		},
+		{
+			name:        "IPv6 to dual",
+			existing:    ip6,
+			wantIngress: []string{ip6, ip4},
+		},
+		{
+			name:        "missing family's range is full",
+			existing:    ip4,
+			takenIP:     ip6,
+			wantIngress: []string{ip4},
+			wantErr:     "IPv6: no IPs left to allocate",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			svc := makeTestService()
+			policy := v1core.IPFamilyPolicyRequireDualStack
+			svc.Spec.IPFamilyPolicy = &policy
+			appendIngressIP(&svc, net.ParseIP(tt.existing))
+			clientset := fake.NewSimpleClientset(&svc)
+
+			lister := newMockIndexer(&svc)
+			if tt.takenIP != "" {
+				other := makeTestService()
+				other.Name = "other"
+				appendIngressIP(&other, net.ParseIP(tt.takenIP))
+				lister = newMockIndexer(&svc, &other)
+			}
+
+			// Each range holds a single address so that we know exactly which one gets added
+			ir4, ir6 := makeIPRanges(ip4+"/32", ip6+"/128")
+			lbc := &LoadBalancerController{
+				clientset:  clientset,
+				unitTestWG: &sync.WaitGroup{},
+				ipv4Ranges: ir4,
+				ipv6Ranges: ir6,
+				svcLister:  lister,
+			}
+
+			err := lbc.allocateService(&svc)
+			lbc.unitTestWG.Wait()
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, lbc.pendingIPs(), "a failed allocation should leave no reservations")
+			}
+
+			got, err := clientset.CoreV1().Services(svc.Namespace).Get(context.Background(), svc.Name,
+				metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("failed to get service: %v", err)
+			}
+			var ingress []string
+			for _, lbi := range got.Status.LoadBalancer.Ingress {
+				ingress = append(ingress, lbi.IP)
+			}
+			assert.Equal(t, tt.wantIngress, ingress)
+		})
 	}
 }
 
