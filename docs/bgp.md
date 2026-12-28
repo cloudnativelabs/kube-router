@@ -293,6 +293,13 @@ Here is sample example to make GoBGP server to listen on multiple IP address:
 kubectl annotate node ip-172-20-46-87.us-west-2.compute.internal "kube-router.io/bgp-local-addresses=172.20.56.25,192.168.1.99"
 ```
 
+IPv6 addresses are also supported, but they must not be wrapped in brackets, and there can't be any spaces between
+entries:
+
+```shell
+kubectl annotate node <kube-node> "kube-router.io/bgp-local-addresses=10.0.0.1,2001:db8::1"
+```
+
 ## GoBGP Admin gRPC Server
 
 Starting in kube-router version >=2.9.0, the gRPC admin server, if enabled, binds to `127.0.0.1` by default. This
