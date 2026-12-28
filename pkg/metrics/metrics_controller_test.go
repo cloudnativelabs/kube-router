@@ -1,8 +1,14 @@
 package metrics
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/healthcheck"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 )
 
 // gatherSyncMetrics returns a throwaway registry holding the two sync collectors, so that each test
@@ -139,6 +146,95 @@ func TestRunObservedSync(t *testing.T) {
 				assert.GreaterOrEqual(t, testutil.ToFloat64(
 					ControllerSyncLastSuccess.WithLabelValues("NetworkPolicyController")), before)
 			}
+		})
+	}
+}
+
+// freeTCPPort asks the kernel for a free port on the given IP and releases it again. It reports false
+// when the IP can't be bound at all, which is how a host without an IPv6 loopback shows up
+func freeTCPPort(t *testing.T, ip string) (uint16, bool) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = ln.Close() }()
+	return uint16(ln.Addr().(*net.TCPAddr).Port), true //nolint:gosec // port always fits in uint16
+}
+
+// useThrowawayRegistry points the package's registerer and gatherer at a fresh registry for the length
+// of a test. Run registers its collectors every time it starts, which the process-wide default
+// registry only tolerates once
+func useThrowawayRegistry(t *testing.T) {
+	t.Helper()
+	registerer, gatherer := DefaultRegisterer, DefaultGatherer
+	t.Cleanup(func() { DefaultRegisterer, DefaultGatherer = registerer, gatherer })
+
+	registry := prometheus.NewRegistry()
+	DefaultRegisterer, DefaultGatherer = registry, registry
+}
+
+// TestRunListensOnConfiguredAddress makes sure the metrics endpoint is actually reachable for every
+// address form accepted by --metrics-addr, including bare and bracketed IPv6 addresses. A listen
+// address built by plain concatenation turns ::1 into ::1:8080, which the server refuses to bind
+func TestRunListensOnConfiguredAddress(t *testing.T) {
+	tests := []struct {
+		name     string
+		addr     string
+		listenIP string
+	}{
+		{name: "IPv4", addr: "127.0.0.1", listenIP: "127.0.0.1"},
+		{name: "bare IPv6", addr: "::1", listenIP: "::1"},
+		{name: "bracketed IPv6", addr: "[::1]", listenIP: "::1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			port, ok := freeTCPPort(t, tt.listenIP)
+			if !ok {
+				t.Skipf("%s not available on this host", tt.listenIP)
+			}
+			useThrowawayRegistry(t)
+
+			config := options.NewKubeRouterConfig()
+			config.MetricsAddr = tt.addr
+			config.MetricsPort = port
+			// The default path comes from the flag definition, which a bare config doesn't carry
+			config.MetricsPath = "/metrics"
+			mc, err := NewMetricsController(config)
+			require.NoError(t, err)
+
+			// Nothing reads heartbeats here, so drain them or the controller blocks on a send and
+			// never gets to see stopCh
+			healthChan := make(chan *healthcheck.ControllerHeartbeat)
+			go func() {
+				for range healthChan {
+				}
+			}()
+			stopCh := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go mc.Run(healthChan, stopCh, &wg)
+			defer func() {
+				close(stopCh)
+				wg.Wait()
+				close(healthChan)
+			}()
+
+			url := "http://" + net.JoinHostPort(tt.listenIP, strconv.Itoa(int(port))) + config.MetricsPath
+			client := &http.Client{Timeout: time.Second}
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+				require.NoError(c, err)
+				resp, err := client.Do(req)
+				require.NoError(c, err)
+				defer func() { _ = resp.Body.Close() }()
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(c, err)
+				assert.Equal(c, http.StatusOK, resp.StatusCode)
+				assert.Contains(c, string(body), "kube_router_build_info",
+					"the endpoint should be serving kube-router's own metrics")
+			}, 3*time.Second, 50*time.Millisecond, "metrics server never became reachable at %s", url)
 		})
 	}
 }

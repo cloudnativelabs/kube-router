@@ -3,7 +3,6 @@ package metrics
 import (
 	"net/http"
 	"runtime"
-	"strconv"
 	"sync"
 	"time"
 
@@ -11,6 +10,7 @@ import (
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/healthcheck"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/version"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -319,7 +319,7 @@ func (mc *Controller) Run(healthChan chan<- *healthcheck.ControllerHeartbeat, st
 	mux := http.NewServeMux()
 
 	srv := &http.Server{
-		Addr:              mc.MetricsAddr + ":" + strconv.Itoa(int(mc.MetricsPort)),
+		Addr:              utils.JoinHostPort(mc.MetricsAddr, mc.MetricsPort),
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second}
 

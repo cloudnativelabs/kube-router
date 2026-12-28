@@ -347,6 +347,9 @@ args:
   - --health-addr=127.0.0.1
 ```
 
+IPv6 addresses are accepted with or without brackets, so `--health-addr=::1` and `--health-addr=[::1]` are
+equivalent. The same applies to `--metrics-addr`.
+
 You still need to configure the `livenessProbe` to use the chosen IP address for the `host` value.
 
 ```yaml
