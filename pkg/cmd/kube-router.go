@@ -16,6 +16,7 @@ import (
 	"github.com/cloudnativelabs/kube-router/v2/pkg/controllers/routing"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/healthcheck"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/k8s/indexers"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/k8s/transforms"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/metrics"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
@@ -24,6 +25,7 @@ import (
 	"k8s.io/klog/v2"
 
 	v1core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -61,6 +63,37 @@ func (s *sharedInformers) Nodes() cache.SharedIndexInformer           { return s
 func (s *sharedInformers) Namespaces() cache.SharedIndexInformer      { return s.namespaces }
 func (s *sharedInformers) NetworkPolicies() cache.SharedIndexInformer { return s.networkPolicies }
 
+// newSharedInformers registers only the informers that the enabled controllers watch. The factory starts every
+// informer that was requested from it, so asking for one a controller does not use would list and watch (and cache)
+// that resource cluster-wide for nothing. Accessors for informers that were not registered return nil.
+func newSharedInformers(factory informers.SharedInformerFactory,
+	config *options.KubeRouterConfig) (*sharedInformers, error) {
+	s := &sharedInformers{}
+	if config.RunRouter || config.RunServiceProxy || config.RunLoadBalancer {
+		s.services = factory.Core().V1().Services().Informer()
+	}
+	if config.RunRouter || config.RunServiceProxy {
+		s.endpointSlices = factory.Discovery().V1().EndpointSlices().Informer()
+		err := s.endpointSlices.AddIndexers(map[string]cache.IndexFunc{
+			indexers.ServiceNameIndex: indexers.ServiceNameIndexFunc,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to add indexers to endpoint slice informer: %w", err)
+		}
+	}
+	if config.RunServiceProxy || config.RunFirewall {
+		s.pods = factory.Core().V1().Pods().Informer()
+	}
+	if config.RunRouter {
+		s.nodes = factory.Core().V1().Nodes().Informer()
+	}
+	if config.RunFirewall {
+		s.namespaces = factory.Core().V1().Namespaces().Informer()
+		s.networkPolicies = factory.Networking().V1().NetworkPolicies().Informer()
+	}
+	return s, nil
+}
+
 // NewKubeRouterDefault returns a KubeRouter object
 func NewKubeRouterDefault(config *options.KubeRouterConfig) (*KubeRouter, error) {
 
@@ -95,6 +128,11 @@ func NewKubeRouterDefault(config *options.KubeRouterConfig) (*KubeRouter, error)
 			return nil, fmt.Errorf("unable to initialize inclusterconfig: %w", err)
 		}
 	}
+
+	// All resources kube-router watches are built-in types, so use protobuf: it is much cheaper to decode than JSON
+	// for the initial lists and the stream of watch events. JSON stays as a fallback.
+	clientconfig.ContentType = runtime.ContentTypeProtobuf
+	clientconfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
 
 	clientset, err := kubernetes.NewForConfig(clientconfig)
 	if err != nil {
@@ -152,22 +190,11 @@ func (kr *KubeRouter) Run() error {
 	go hc.RunServer(stopCh, &wg)
 
 	// Setup factory and informers
-	informerFactory := informers.NewSharedInformerFactory(kr.Client, 0)
-	krInformers := &sharedInformers{
-		services:        informerFactory.Core().V1().Services().Informer(),
-		endpointSlices:  informerFactory.Discovery().V1().EndpointSlices().Informer(),
-		pods:            informerFactory.Core().V1().Pods().Informer(),
-		nodes:           informerFactory.Core().V1().Nodes().Informer(),
-		namespaces:      informerFactory.Core().V1().Namespaces().Informer(),
-		networkPolicies: informerFactory.Networking().V1().NetworkPolicies().Informer(),
-	}
-
-	// Add custom indexers
-	err = krInformers.EndpointSlices().AddIndexers(map[string]cache.IndexFunc{
-		indexers.ServiceNameIndex: indexers.ServiceNameIndexFunc,
-	})
+	informerFactory := informers.NewSharedInformerFactoryWithOptions(kr.Client, 0,
+		informers.WithTransform(transforms.Transform))
+	krInformers, err := newSharedInformers(informerFactory, kr.Config)
 	if err != nil {
-		return fmt.Errorf("failed to add indexers to endpoint slice informer: %w", err)
+		return err
 	}
 
 	informerFactory.Start(stopCh)
