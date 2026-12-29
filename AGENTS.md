@@ -669,6 +669,12 @@ func TestParallel(t *testing.T) {
 }
 ```
 
+### Regression Tests
+
+When you fix a bug, undo the fix and make sure that the test fails without `-race`, because CI doesn't use it. For
+code that depends on timing, avoid sleeps and racing goroutines. Check the state from inside a mock, or use
+`testing/synctest`.
+
 ### Test Coverage
 
 1. Run tests with coverage:
