@@ -712,21 +712,26 @@ func TestIntegration(t *testing.T) {
 
 ## Refactoring Guidelines
 
-When refactoring code, ensure the following:
+When refactoring, favor readability and locality of logic. Keep the steps that explain a decision close together
+so you can follow the code from top to bottom.
 
-### Function Size
+### Function Size and Helpers
 
-- Try to ensure functions are a maximum of 50 lines
-- Prefer function sizes of approximately 30 lines or less
-- Don't create functions for code that is less than 5 lines long
-- Ensure that all functions created encapsulate related logic while obeying max lengths
-- If you can't follow these guidelines, ask for guidance rather than assuming
+Around 30 lines is a useful starting point. If a function grows past 50 lines, look for distinct operations you
+could pull out. Feel free to keep a longer function when splitting it would make the logic harder to follow.
+You don't need to ask for approval based on line count alone.
+
+- Extract a helper when its name tells you enough to follow the caller without reading the implementation.
+  Even a few lines can be worth naming if they capture a shared rule or isolate a tricky operation.
+- If a single-use helper just builds or filters a map or slice, try reading it inline where the result is used.
+  Keep it there if that makes the decision clearer. Avoid passing intermediate maps between helpers just to
+  shorten a function.
 
 ### Code Quality
 
 - For any hard-coded variables encountered during a refactor, consider whether they should be added as constants
-- Prioritize keeping code as DRY (Don't Repeat Yourself) as possible and minimize repetition
-- If you find elements of code that are reused in the current file, refactor those as well to use the refactored functions
+- Share logic when callers need to follow the same rule and should change together. A little repetition is fine
+  when combining similar code would obscure why the callers behave differently.
 
 ### Constants
 
