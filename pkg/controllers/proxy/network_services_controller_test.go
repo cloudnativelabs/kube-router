@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/controllers/testhelpers"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/k8s/indexers"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	"github.com/moby/ipvs"
@@ -2294,9 +2295,10 @@ func newTestEndpointSliceWithPorts(ports ...discoveryv1.EndpointPort) *discovery
 	return es
 }
 
-func newTestNSCWithEndpointSlices(t *testing.T, epSlices ...*discoveryv1.EndpointSlice) *NetworkServicesController {
+func newTestNSCWithEndpointSlices(t testing.TB, epSlices ...*discoveryv1.EndpointSlice) *NetworkServicesController {
 	t.Helper()
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+		cache.Indexers{indexers.ServiceNameIndex: indexers.ServiceNameIndexFunc})
 	for _, es := range epSlices {
 		if err := indexer.Add(es); err != nil {
 			t.Fatalf("failed to add EndpointSlice %s to indexer: %v", es.Name, err)
