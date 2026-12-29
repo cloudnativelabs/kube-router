@@ -726,12 +726,23 @@ You don't need to ask for approval based on line count alone.
 - If a single-use helper just builds or filters a map or slice, try reading it inline where the result is used.
   Keep it there if that makes the decision clearer. Avoid passing intermediate maps between helpers just to
   shorten a function.
+- Only make a function a method if it needs the receiver's state. If it just needs a value or two, pass those in so
+  that we can test it without building a controller.
+- Name a function for what it does, not for what it returns. `rebuildServiceEndpoints()` tells you more than
+  `endpointsMapWithService()`.
+- Create variables right before they're used, and return early before doing work that might not be needed. If a
+  function still has a few distinct steps, a short comment above each one helps.
+- Don't make callers follow a sequence of calls to keep a helper's state correct. If a helper only works when its
+  methods are called in the right order, simplify it or have it own the whole sequence.
 
 ### Code Quality
 
 - For any hard-coded variables encountered during a refactor, consider whether they should be added as constants
 - Share logic when callers need to follow the same rule and should change together. A little repetition is fine
   when combining similar code would obscure why the callers behave differently.
+- Avoid growing files that are already large, like `network_services_controller.go`. When you extract or
+  substantially rewrite something, move it to a focused file in the same package. Leave code that you aren't
+  otherwise changing where it is.
 
 ### Constants
 
