@@ -54,7 +54,9 @@ kube-router is a turnkey solution for Kubernetes networking that provides:
 │        └── routing/       # Pod & Service routing logic
 ├── internal/               # Private implementation code
 │   ├── nlretry/            # Netlink retry logic
-│   └── testutils/          # Internal test utilities
+│   ├── testutils/          # Internal test utilities
+│   └── xtables/            # iptables logic
+│        └── iptorder/      # Keeps our rules in order in shared chains
 ├── testdata/               # Test fixtures and data
 ├── daemonset/              # Kubernetes deployment manifests
 ├── cni/                    # Kubernetes CNI configuration files
