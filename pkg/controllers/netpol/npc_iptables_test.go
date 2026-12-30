@@ -2,7 +2,9 @@ package netpol
 
 import (
 	"bytes"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +13,8 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 
+	"github.com/cloudnativelabs/kube-router/v2/internal/xtables/iptorder"
+	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 )
 
@@ -431,4 +435,59 @@ func TestCleanupStaleRulesPayload(t *testing.T) {
 			}
 		})
 	}
+}
+
+// tLeadingRules returns the leading rules of a controller that has the same load balancer range configured twice
+func tLeadingRules(t *testing.T) map[string][]iptorder.Rule {
+	t.Helper()
+	ranges, err := svcip.NewValidator(svcip.Config{
+		ClusterIPCIDRs:    []string{"10.96.0.0/16"},
+		ExternalIPCIDRs:   []string{"10.243.0.0/24"},
+		LoadBalancerCIDRs: []string{"10.243.1.0/24", "10.243.1.7/24"},
+		EnableIPv4:        true,
+	})
+	require.NoError(t, err)
+	npc := &NetworkPolicyControllerIptables{NetworkPolicyControllerBase: &NetworkPolicyControllerBase{
+		ipRanges: ranges, serviceNodePortRange: "30000:32767"}}
+	return npc.leadingRules(v1.IPv4Protocol)
+}
+
+// tLeadingSave has all of tLeadingRules in place. The rules and their IDs come from a real node, if they stop
+// matching then upgrading would leave the old rules behind.
+const tLeadingSave = `*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:KUBE-ROUTER-FORWARD - [0:0]
+:KUBE-ROUTER-INPUT - [0:0]
+:KUBE-ROUTER-OUTPUT - [0:0]
+-A INPUT -m comment --comment "kube-router netpol - 4IA2OSFRMVNDXBVV" -j KUBE-ROUTER-INPUT
+-A INPUT -j KUBE-FIREWALL
+-A FORWARD -m comment --comment "kube-router netpol - TEMCG2JMHZYE7H7T" -j KUBE-ROUTER-FORWARD
+-A FORWARD -j KUBE-FORWARD
+-A OUTPUT -m comment --comment "kube-router netpol - VEAAIY32XVBHCSCY" -j KUBE-ROUTER-OUTPUT
+-A KUBE-ROUTER-INPUT -d 10.96.0.0/16 -m comment --comment "allow traffic to primary/secondary cluster IP range - SNTYMH62NUPYPSYC" -j RETURN
+-A KUBE-ROUTER-INPUT -p tcp -m comment --comment "allow LOCAL TCP traffic to node ports - LR7XO7NXDBGQJD2M" -m addrtype --dst-type LOCAL -m multiport --dports 30000:32767 -j RETURN
+-A KUBE-ROUTER-INPUT -p udp -m comment --comment "allow LOCAL UDP traffic to node ports - 76UCBPIZNGJNWNUZ" -m addrtype --dst-type LOCAL -m multiport --dports 30000:32767 -j RETURN
+-A KUBE-ROUTER-INPUT -p sctp -m comment --comment "allow LOCAL SCTP traffic to node ports - YU47VQ3DEDE3VDG7" -m addrtype --dst-type LOCAL -m multiport --dports 30000:32767 -j RETURN
+-A KUBE-ROUTER-INPUT -d 10.243.0.0/24 -m comment --comment "allow traffic to external IP range: 10.243.0.0/24 - P54UA55HJ2MVABJL" -j RETURN
+-A KUBE-ROUTER-INPUT -d 10.243.1.0/24 -m comment --comment "allow traffic to load balancer IP range: 10.243.1.0/24 - GNMUGXUVWPZFLO4Q" -j RETURN
+-A KUBE-ROUTER-INPUT -s 10.42.0.5/32 -m comment --comment "default/web-0 out" -j KUBE-POD-FW-J3VXQYNMB6TLZK2A
+COMMIT
+`
+
+type tFailingRestorer struct{ t *testing.T }
+
+func (r tFailingRestorer) Restore(_ string, payload []byte) error {
+	r.t.Errorf("unexpected restore:\n%s", payload)
+	return nil
+}
+
+// TestLeadingRulesMatchLiveRules checks that upgrading a node doesn't touch the rules that it already has
+func TestLeadingRulesMatchLiveRules(t *testing.T) {
+	rules := tLeadingRules(t)
+	assert.Len(t, rules[kubeInputChainName], 6, "the range that's configured twice should only have one rule")
+	leading := iptorder.Leading{Table: "filter", Chains: slices.Collect(maps.Values(defaultChains)), Rules: rules}
+	_, err := leading.Ensure(func() (string, error) { return tLeadingSave, nil }, tFailingRestorer{t})
+	require.NoError(t, err)
 }

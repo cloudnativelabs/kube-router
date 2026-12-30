@@ -4,6 +4,7 @@ package netpol
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -279,6 +280,189 @@ func tCheckPositionedForwardJump(t *testing.T, backend string, family v1.IPFamil
 		assert.Equal(t, append([]string{"-P FORWARD ACCEPT"}, want...), rules)
 	}
 	assert.Equal(t, 1, writes, "a second sync should leave the reconciled jump in place")
+}
+
+// tCountingRestorer counts restores and calls beforeRestore, if it's set, before each of them
+type tCountingRestorer struct {
+	utils.IPTablesSaveRestorer
+	restores      int
+	beforeRestore func()
+}
+
+func (r *tCountingRestorer) Restore(table string, payload []byte) error {
+	r.restores++
+	if r.beforeRestore != nil {
+		r.beforeRestore()
+	}
+	return r.IPTablesSaveRestorer.Restore(table, payload)
+}
+
+// tNewPositioningController returns a controller for family that can run ensureTopLevelChains
+func tNewPositioningController(t *testing.T, backend string, family v1.IPFamily, loadBalancerRanges ...string,
+) (*NetworkPolicyControllerIptables, *tCountingRestorer) {
+	t.Helper()
+	setUpIptablesTest(t)
+	tUseBackend(t, backend, family)
+	npc := tNewController(t, family)
+	ranges, err := svcip.NewValidator(svcip.Config{
+		ClusterIPCIDRs:    []string{tFamilyFixture(family, "10.43.0.0/16")},
+		LoadBalancerCIDRs: loadBalancerRanges,
+		EnableIPv4:        family == v1.IPv4Protocol,
+		EnableIPv6:        family == v1.IPv6Protocol,
+	})
+	require.NoError(t, err)
+	npc.ipRanges = ranges
+	npc.serviceNodePortRange = "30000:32767"
+	restorer := &tCountingRestorer{IPTablesSaveRestorer: npc.iptablesSaveRestore[family]}
+	npc.iptablesSaveRestore[family] = restorer
+	return npc, restorer
+}
+
+// tAssertInputRules checks that KUBE-ROUTER-INPUT has exactly the leading rules followed by rest, by comment
+func tAssertInputRules(t *testing.T, npc *NetworkPolicyControllerIptables, family v1.IPFamily, rest ...string) {
+	t.Helper()
+	comments := []string{"cluster IP range", "LOCAL TCP", "LOCAL UDP", "LOCAL SCTP", "load balancer IP range"}
+	comments = append(comments, rest...)
+	rules, err := npc.iptablesCmdHandlers[family].List("filter", kubeInputChainName)
+	require.NoError(t, err)
+	rules = rules[1:] // the first line declares the chain
+	require.Len(t, rules, len(comments), "unexpected rules: %v", rules)
+	for i, comment := range comments {
+		assert.Contains(t, rules[i], comment, "rule %d", i+1)
+	}
+}
+
+func TestPrivilegedEnsureTopLevelChainsPositionsInputRules(t *testing.T) {
+	for _, backend := range tBackends {
+		for _, family := range tFamilies {
+			t.Run(backend+"/"+string(family), func(t *testing.T) {
+				loadBalancerRange := tFamilyFixture(family, "10.42.0.0/16")
+				npc, restorer := tNewPositioningController(t, backend, family, loadBalancerRange, loadBalancerRange)
+				require.NoError(t, npc.ensureTopLevelChains(), "empty chain and a range that's configured twice")
+				tAssertInputRules(t, npc, family)
+				assert.Equal(t, 1, restorer.restores)
+				require.NoError(t, npc.ensureTopLevelChains())
+				assert.Equal(t, 1, restorer.restores, "a second sync shouldn't change anything")
+
+				ipt := npc.iptablesCmdHandlers[family]
+				require.NoError(t, ipt.Append("filter", kubeInputChainName, "-m", "comment", "--comment", "pod jump"))
+				require.NoError(t, ipt.Insert("filter", kubeInputChainName, 1, "-m", "comment", "--comment", "foreign"))
+				require.NoError(t, ipt.Delete("filter", kubeInputChainName, "3"))
+				require.NoError(t, npc.ensureTopLevelChains())
+				tAssertInputRules(t, npc, family, "foreign", "pod jump")
+				assert.Equal(t, 2, restorer.restores, "one restore should fix the whole table")
+				assert.Contains(t, npc.filterTableRules[family].String(), "LOCAL TCP",
+					"the sync should get a save from after the restore")
+			})
+		}
+	}
+}
+
+func TestPrivilegedEnsureTopLevelChainsRetriesLostRace(t *testing.T) {
+	const foreign = "-A FORWARD -m comment --comment foreign"
+	for _, backend := range tBackends {
+		for _, family := range tFamilies {
+			t.Run(backend+"/"+string(family), func(t *testing.T) {
+				npc, restorer := tNewPositioningController(t, backend, family)
+				require.NoError(t, npc.ensureTopLevelChains())
+				ipt := npc.iptablesCmdHandlers[family]
+				require.NoError(t, ipt.Insert("filter", "FORWARD", 1, "-m", "comment", "--comment", "foreign"))
+
+				restorer.restores = 0
+				restorer.beforeRestore = func() {
+					if restorer.restores == 1 {
+						require.NoError(t, ipt.Delete("filter", "FORWARD", "2"), "delete our jump")
+					}
+				}
+				require.NoError(t, npc.ensureTopLevelChains())
+				assert.Equal(t, 2, restorer.restores, "the first restore should have failed")
+				rules, err := ipt.List("filter", "FORWARD")
+				require.NoError(t, err)
+				require.Len(t, rules, 3)
+				assert.Contains(t, rules[1], "-j "+kubeForwardChainName)
+				assert.Equal(t, foreign, rules[2])
+			})
+		}
+	}
+}
+
+// TestPrivilegedEnsureTopLevelChainsUnreadableTable checks what we do if native nft rules keep iptables-save from
+// printing the table. In our own chains that's a hard error, in any other chain we still have to move our jump.
+func TestPrivilegedEnsureTopLevelChainsUnreadableTable(t *testing.T) {
+	const otherChain = "OTHER"
+	unreadable := []string{"meta", "time", "1", "counter"}                      // iptables-save fails
+	incompatible := []string{"ct", "state", "vmap", "{ established : accept }"} // iptables-save exits with 0
+	tests := []struct {
+		name     string
+		chain    string
+		rule     []string
+		saveOnly bool
+	}{
+		{name: "unreadable rule in FORWARD", chain: "FORWARD", rule: unreadable},
+		{name: "incompatible rule in KUBE-ROUTER-FORWARD", chain: kubeForwardChainName, rule: incompatible},
+		{name: "unreadable rule in another chain", chain: otherChain, rule: unreadable, saveOnly: true},
+		{name: "incompatible rule in another chain", chain: otherChain, rule: incompatible, saveOnly: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			npc, _ := tNewPositioningController(t, "nft", v1.IPv4Protocol)
+			if _, err := exec.LookPath("nft"); err != nil {
+				t.Skip("Test requires nft in PATH.")
+			}
+			nft := func(args ...string) string {
+				t.Helper()
+				out, err := exec.CommandContext(t.Context(), "nft", args...).CombinedOutput()
+				require.NoError(t, err, "nft %v: %s", args, out)
+				return string(out)
+			}
+			require.NoError(t, npc.ensureTopLevelChains())
+			ipt := npc.iptablesCmdHandlers[v1.IPv4Protocol]
+			require.NoError(t, ipt.NewChain("filter", otherChain))
+			require.NoError(t, ipt.Insert("filter", "FORWARD", 1, "-m", "comment", "--comment", "foreign"))
+			nft(append([]string{"add", "rule", "ip", "filter", tt.chain}, tt.rule...)...)
+			before := nft("list", "table", "ip", "filter")
+
+			err := npc.ensureTopLevelChains()
+			require.Error(t, err)
+			assert.Equal(t, tt.saveOnly, errors.Is(err, errSaveFilterTable), "unexpected kind of error: %v", err)
+			if !tt.saveOnly {
+				assert.Equal(t, before, nft("list", "table", "ip", "filter"))
+				return
+			}
+			rules, err := ipt.List("filter", "FORWARD")
+			require.NoError(t, err)
+			require.Len(t, rules, 3)
+			assert.Contains(t, rules[1], "-j "+kubeForwardChainName)
+			assert.Contains(t, rules[2], "foreign")
+			assert.Contains(t, nft("list", "chain", "ip", "filter", otherChain), tt.rule[1], "the foreign rule is gone")
+		})
+	}
+}
+
+func TestPrivilegedCleanupAfterEnsureTopLevelChains(t *testing.T) {
+	for _, backend := range tBackends {
+		for _, family := range tFamilies {
+			t.Run(backend+"/"+string(family), func(t *testing.T) {
+				npc, _ := tNewPositioningController(t, backend, family)
+				ipt := npc.iptablesCmdHandlers[family]
+				require.NoError(t, ipt.Append("filter", "FORWARD", "-m", "comment", "--comment", "foreign"))
+				require.NoError(t, npc.ensureTopLevelChains())
+
+				npc.Cleanup()
+				for builtinChain, customChain := range defaultChains {
+					rules, err := ipt.List("filter", builtinChain)
+					require.NoError(t, err)
+					assert.NotContains(t, strings.Join(rules, "\n"), customChain)
+					exists, err := ipt.ChainExists("filter", customChain)
+					require.NoError(t, err)
+					assert.False(t, exists, "chain %s should be gone", customChain)
+				}
+				exists, err := ipt.Exists("filter", "FORWARD", "-m", "comment", "--comment", "foreign")
+				require.NoError(t, err)
+				assert.True(t, exists, "foreign rule")
+			})
+		}
+	}
 }
 
 // tSaveCleanupRestore runs the iptables-save, cleanupStaleRules and iptables-restore steps of a full sync (or of a

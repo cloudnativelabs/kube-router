@@ -2,16 +2,16 @@ package netpol
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/base32"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cloudnativelabs/kube-router/v2/internal/xtables/iptorder"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/healthcheck"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/metrics"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
@@ -20,6 +20,9 @@ import (
 	v1core "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 )
+
+// errSaveFilterTable means that our top level chains are fine, but that we can't read the filter table as a whole
+var errSaveFilterTable = errors.New("failed to run iptables-save for the filter table")
 
 // NetworkPolicyControllerIptables is the iptables-based implementation of NetworkPolicyController.
 // It uses iptables chains and ipsets to enforce Kubernetes network policies. This is the original
@@ -42,7 +45,9 @@ func (npc *NetworkPolicyControllerIptables) Run(
 	klog.Info("Starting network policy controller")
 
 	// setup kube-router specific top level custom chains (KUBE-ROUTER-INPUT, KUBE-ROUTER-FORWARD, KUBE-ROUTER-OUTPUT)
-	if err := npc.ensureTopLevelChains(); err != nil {
+	if err := npc.ensureTopLevelChains(); errors.Is(err, errSaveFilterTable) {
+		klog.Errorf("Top level chains are in place, but syncs will fail: %v", err)
+	} else if err != nil {
 		klog.Fatalf("Failed to setup top level chains: %v", err)
 	}
 
@@ -134,11 +139,6 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 
 	klog.V(1).Infof("Starting sync of iptables with version: %s", syncVersion)
 
-	// ensure kube-router specific top level chains and corresponding rules exist
-	if err := npc.ensureTopLevelChains(); err != nil {
-		return fmt.Errorf("failed to ensure top level chains: %w", err)
-	}
-
 	// ensure default network policy chain that is applied to traffic from/to the pods that does not match any network
 	// policy
 	npc.ensureDefaultNetworkPolicyChain()
@@ -149,31 +149,19 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 	// Per-sync safety net for KUBE-NWPLCY-TAIL; the chain itself is built by ensureDefaultTailChain() in Run().
 	npc.ensureDefaultTailChainExists()
 
+	// ensure kube-router specific top level chains and corresponding rules exist. This also saves the filter table that
+	// the rest of the sync works on, so it has to come after everything above that changes the table directly.
+	if err := npc.ensureTopLevelChains(); errors.Is(err, errSaveFilterTable) {
+		return err
+	} else if err != nil {
+		// Without the jumps to our chains policies aren't enforced at all, so like for the chains above we don't carry on
+		klog.Fatalf("Failed to ensure top level chains: %v", err)
+	}
+
 	pods := newPodSnapshot(npc.podLister)
 	networkPoliciesInfo, err = npc.buildNetworkPoliciesInfo(pods)
 	if err != nil {
 		return fmt.Errorf("failed to build network policies: %w", err)
-	}
-
-	for ipFamily, iptablesSaveRestore := range npc.iptablesSaveRestore {
-		npc.filterTableRules[ipFamily].Reset()
-		saveStart := time.Now()
-		err := iptablesSaveRestore.SaveInto("filter", npc.filterTableRules[ipFamily])
-		saveEndTime := time.Since(saveStart)
-		if npc.MetricsEnabled {
-			//nolint:exhaustive // we don't need exhaustive searching for IP Families
-			switch ipFamily {
-			case v1core.IPv4Protocol:
-				metrics.ControllerIptablesV4SaveTime.Observe(saveEndTime.Seconds())
-			case v1core.IPv6Protocol:
-				metrics.ControllerIptablesV6SaveTime.Observe(saveEndTime.Seconds())
-			}
-		}
-		klog.V(1).Infof("Saving %v iptables rules took %v", ipFamily, saveEndTime)
-
-		if err != nil {
-			return fmt.Errorf("failed to run iptables-save for %v: %w", ipFamily, err)
-		}
 	}
 
 	activePolicyChains, activePolicyIPSets, err := npc.syncNetworkPolicyChains(networkPoliciesInfo, syncVersion)
@@ -229,57 +217,42 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 	return nil
 }
 
-func (npc *NetworkPolicyControllerIptables) ensureRuleAtPosition(
-	family v1core.IPFamily, chain string, position int, ruleSpec []string,
-) error {
-	const table = "filter"
-	commentIndex := slices.Index(ruleSpec, "--comment") + 1
-	if commentIndex == 0 || commentIndex == len(ruleSpec) {
-		return fmt.Errorf("missing comment in rule for %s chain: %v", chain, ruleSpec)
-	}
-	hash := sha256.Sum256([]byte(chain + strings.Join(ruleSpec, "")))
-	ruleSpec = slices.Clone(ruleSpec)
-	ruleSpec[commentIndex] += " - " + base32.StdEncoding.EncodeToString(hash[:])[:16]
-	commentMatch := " --comment " + strconv.Quote(ruleSpec[commentIndex]) + " "
-
-	handler := npc.iptablesCmdHandlers[family]
-	rules, err := handler.List(table, chain)
-	if err != nil {
-		return fmt.Errorf("list rules in %s chain: %w", chain, err)
+// leadingRules returns the rules that belong at the top of each chain, in order. The comments here are frozen: they
+// are hashed into the rule's ID and matched against live state, so rewording them churns every leading rule on
+// upgrade (see the note on ensureExplicitAccept).
+func (npc *NetworkPolicyControllerIptables) leadingRules(family v1core.IPFamily) map[string][]iptorder.Rule {
+	rules := make(map[string][]iptorder.Rule, len(defaultChains)+1)
+	for builtinChain, customChain := range defaultChains {
+		rules[builtinChain] = []iptorder.Rule{iptorder.NewRule(builtinChain,
+			"-m", "comment", "--comment", "kube-router netpol", "-j", customChain)}
 	}
 
-	var rulePosition, currentPosition, copies int
-	for _, rule := range rules {
-		if !strings.HasPrefix(rule, "-A ") {
-			continue // Chain policies and declarations do not occupy rule positions.
-		}
-		rulePosition++
-		if strings.Contains(rule, commentMatch) {
-			currentPosition = rulePosition
-			copies++
+	addInputRule := func(ruleSpec ...string) {
+		rule := iptorder.NewRule(kubeInputChainName, ruleSpec...)
+		// The same range can be configured more than once
+		if !slices.Contains(rules[kubeInputChainName], rule) {
+			rules[kubeInputChainName] = append(rules[kubeInputChainName], rule)
 		}
 	}
-
-	switch {
-	case copies == 1 && currentPosition == position:
-		return nil
-	case copies == 0:
-		if err := handler.Insert(table, chain, position, ruleSpec...); err != nil {
-			return fmt.Errorf("insert rule at position %d in %s chain: %w", position, chain, err)
-		}
-		return nil
+	for _, clusterIPRange := range npc.ipRanges.ClusterIPRanges(family) {
+		addInputRule("-m", "comment", "--comment", "allow traffic to primary/secondary cluster IP range",
+			"-d", clusterIPRange.String(), "-j", "RETURN")
 	}
-
-	// Delete by full specification and reinsert in one no-flush transaction. A concurrent prepend
-	// can change positions, and separate delete and insert commands would temporarily remove the rule.
-	ruleSpec[commentIndex] = strconv.Quote(ruleSpec[commentIndex])
-	spec := strings.Join(ruleSpec, " ")
-	deletes := strings.Repeat(fmt.Sprintf("-D %s %s\n", chain, spec), copies)
-	payload := fmt.Sprintf("*filter\n%s-I %s %d %s\nCOMMIT\n", deletes, chain, position, spec)
-	if err := npc.iptablesSaveRestore[family].Restore(table, []byte(payload)); err != nil {
-		return fmt.Errorf("move rule to position %d in %s chain: %w", position, chain, err)
+	for _, protocol := range []string{"tcp", "udp", "sctp"} {
+		addInputRule("-p", protocol, "-m", "comment", "--comment",
+			"allow LOCAL "+strings.ToUpper(protocol)+" traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
+			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN")
 	}
-	return nil
+	for _, externalIPRange := range npc.ipRanges.ExternalIPRanges(family) {
+		addInputRule("-m", "comment", "--comment", "allow traffic to external IP range: "+externalIPRange.String(),
+			"-d", externalIPRange.String(), "-j", "RETURN")
+	}
+	for _, loadBalancerIPRange := range npc.ipRanges.LoadBalancerIPRanges(family) {
+		addInputRule("-m", "comment", "--comment",
+			"allow traffic to load balancer IP range: "+loadBalancerIPRange.String(),
+			"-d", loadBalancerIPRange.String(), "-j", "RETURN")
+	}
+	return rules
 }
 
 // Creates custom chains KUBE-ROUTER-INPUT, KUBE-ROUTER-FORWARD, KUBE-ROUTER-OUTPUT
@@ -288,122 +261,74 @@ func (npc *NetworkPolicyControllerIptables) ensureRuleAtPosition(
 // -A FORWARD -m comment --comment "kube-router netpol" -j KUBE-ROUTER-FORWARD
 // -A OUTPUT  -m comment --comment "kube-router netpol" -j KUBE-ROUTER-OUTPUT
 //
-// The comments here are frozen: they are hashed into the rule UUID and matched against live state,
-// so rewording them churns every positioned rule on upgrade (see the note on ensureExplicitAccept).
+// Afterwards filterTableRules holds a current save of the filter table, so that a sync doesn't need another one. The
+// error is an errSaveFilterTable if only that save failed, any other error means that policies might not be enforced.
 func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
-	const serviceVIPPosition = 1
-	rulePosition := map[v1core.IPFamily]int{v1core.IPv4Protocol: 1, v1core.IPv6Protocol: 1}
-
-	for family, handler := range npc.iptablesCmdHandlers {
-		for builtinChain, customChain := range defaultChains {
-			exists, err := handler.ChainExists("filter", customChain)
-			if err != nil {
-				klog.Fatalf("failed to run iptables command to create %s chain due to %s", customChain,
-					err.Error())
-			}
-			if !exists {
-				klog.V(2).Infof("Custom chain was missing, creating: %s in filter table", customChain)
-				err = handler.NewChain("filter", customChain)
-				if err != nil {
-					klog.Fatalf("failed to run iptables command to create %s chain due to %s", customChain,
-						err.Error())
-				}
-			}
-			args := []string{"-m", "comment", "--comment", "kube-router netpol", "-j", customChain}
-			klog.V(2).Infof("Ensuring jump to chain %s from %s at position %d", customChain, builtinChain,
-				serviceVIPPosition)
-			if err := npc.ensureRuleAtPosition(family, builtinChain, serviceVIPPosition, args); err != nil {
-				return err
-			}
-		}
-	}
-
 	if len(npc.ipRanges.ClusterIPRanges()) == 0 {
-		klog.Fatalf("Primary service cluster IP range is not configured")
-	}
-	for _, family := range []v1core.IPFamily{v1core.IPv4Protocol, v1core.IPv6Protocol} {
-		for _, serviceRange := range npc.ipRanges.ClusterIPRanges(family) {
-			klog.V(2).Infof("Allow traffic to ingress towards Cluster IP Range: %s for family: %s",
-				serviceRange.String(), family)
-			args := []string{"-m", "comment", "--comment", "allow traffic to primary/secondary cluster IP range",
-				"-d", serviceRange.String(), "-j", "RETURN"}
-			if err := npc.ensureRuleAtPosition(family, kubeInputChainName, rulePosition[family], args); err != nil {
-				return err
-			}
-			rulePosition[family]++
-		}
+		return errors.New("primary service cluster IP range is not configured")
 	}
 
-	for family := range npc.iptablesCmdHandlers {
-		whitelistTCPNodeports := []string{"-p", "tcp", "-m", "comment", "--comment",
-			"allow LOCAL TCP traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
-			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN"}
-		klog.V(2).Infof("Allow TCP traffic to ingress towards node port range: %s for family: %s",
-			npc.serviceNodePortRange, family)
-		if err := npc.ensureRuleAtPosition(
-			family, kubeInputChainName, rulePosition[family], whitelistTCPNodeports); err != nil {
-			return err
+	var saveErrs error
+	for family := range npc.iptablesSaveRestore {
+		err := npc.ensureTopLevelChainsForFamily(family)
+		if errors.Is(err, errSaveFilterTable) {
+			saveErrs = errors.Join(saveErrs, err)
+		} else if err != nil {
+			return fmt.Errorf("%s: %w", family, err)
 		}
-		rulePosition[family]++
-
-		whitelistUDPNodeports := []string{"-p", "udp", "-m", "comment", "--comment",
-			"allow LOCAL UDP traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
-			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN"}
-		klog.V(2).Infof("Allow UDP traffic to ingress towards node port range: %s for family: %s",
-			npc.serviceNodePortRange, family)
-		if err := npc.ensureRuleAtPosition(
-			family, kubeInputChainName, rulePosition[family], whitelistUDPNodeports); err != nil {
-			return err
-		}
-		rulePosition[family]++
-
-		whitelistSCTPNodeports := []string{"-p", "sctp", "-m", "comment", "--comment",
-			"allow LOCAL SCTP traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
-			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN"}
-		klog.V(2).Infof("Allow SCTP traffic to ingress towards node port range: %s for family: %s",
-			npc.serviceNodePortRange, family)
-		if err := npc.ensureRuleAtPosition(
-			family, kubeInputChainName, rulePosition[family], whitelistSCTPNodeports); err != nil {
-			return err
-		}
-		rulePosition[family]++
 	}
+	return saveErrs
+}
 
-	for _, family := range []v1core.IPFamily{v1core.IPv4Protocol, v1core.IPv6Protocol} {
-		handler := npc.iptablesCmdHandlers[family]
-		if handler == nil {
-			continue
+func (npc *NetworkPolicyControllerIptables) ensureTopLevelChainsForFamily(family v1core.IPFamily) error {
+	leading := iptorder.Leading{Table: "filter", Chains: slices.Collect(maps.Values(defaultChains)),
+		Rules: npc.leadingRules(family)}
+	var saveErr error
+	changed, err := leading.Ensure(func() (string, error) {
+		if saveErr = npc.saveFilterTable(family); saveErr != nil {
+			// One rule that iptables can't read fails the whole save, even if it's in a chain that we don't care about
+			return leading.List(npc.iptablesCmdHandlers[family])
 		}
-		for _, externalIPRange := range npc.ipRanges.ExternalIPRanges(family) {
-			whitelistServiceVips := []string{"-m", "comment", "--comment",
-				"allow traffic to external IP range: " + externalIPRange.String(), "-d", externalIPRange.String(),
-				"-j", "RETURN"}
-			klog.V(2).Infof("Allow traffic to ingress towards External IP Range: %s for family: %s",
-				externalIPRange.String(), family)
-			if err := npc.ensureRuleAtPosition(
-				family, kubeInputChainName, rulePosition[family], whitelistServiceVips); err != nil {
-				return err
-			}
-			rulePosition[family]++
+		return npc.filterTableRules[family].String(), nil
+	}, npc.iptablesSaveRestore[family])
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return saveErr
+	}
+	return npc.saveFilterTable(family)
+}
+
+// saveFilterTable replaces the contents of filterTableRules for family with the current filter table
+func (npc *NetworkPolicyControllerIptables) saveFilterTable(family v1core.IPFamily) error {
+	npc.filterTableRules[family].Reset()
+	saveStart := time.Now()
+	err := npc.iptablesSaveRestore[family].SaveInto("filter", npc.filterTableRules[family])
+	saveEndTime := time.Since(saveStart)
+	if npc.MetricsEnabled {
+		//nolint:exhaustive // we don't need exhaustive searching for IP Families
+		switch family {
+		case v1core.IPv4Protocol:
+			metrics.ControllerIptablesV4SaveTime.Observe(saveEndTime.Seconds())
+		case v1core.IPv6Protocol:
+			metrics.ControllerIptablesV6SaveTime.Observe(saveEndTime.Seconds())
 		}
-		for _, loadBalancerIPRange := range npc.ipRanges.LoadBalancerIPRanges(family) {
-			whitelistServiceVips := []string{"-m", "comment", "--comment",
-				"allow traffic to load balancer IP range: " + loadBalancerIPRange.String(), "-d", loadBalancerIPRange.String(),
-				"-j", "RETURN"}
-			klog.V(2).Infof("Allow traffic to ingress towards Load Balancer IP Range: %s for family: %s",
-				loadBalancerIPRange.String(), family)
-			if err := npc.ensureRuleAtPosition(
-				family, kubeInputChainName, rulePosition[family], whitelistServiceVips); err != nil {
-				return err
-			}
-			rulePosition[family]++
-		}
+	}
+	klog.V(1).Infof("Saving %v iptables rules took %v", family, saveEndTime)
+	if err != nil {
+		return fmt.Errorf("%w (%v): %w", errSaveFilterTable, family, err)
+	}
+	// If iptables-nft can't represent the table, iptables-save only prints a comment about it and still exits with 0
+	saved := npc.filterTableRules[family].String()
+	if saved != "" && !strings.Contains(saved, "*filter\n") {
+		return fmt.Errorf("%w (%v): %s", errSaveFilterTable, family, strings.TrimSpace(saved))
 	}
 	return nil
 }
 
 // IMPORTANT: this comment (and the ones flagged "frozen" in ensureTailChainPosition,
-// ensureCommonPolicyChain, ensureDefaultNetworkPolicyChain, ensureTopLevelChains) feeds an
+// ensureCommonPolicyChain, ensureDefaultNetworkPolicyChain, leadingRules) feeds an
 // AppendUnique/Exists check against live iptables, so it is part of the rule's identity: rewording
 // it orphans the old rule on upgrade and appends a duplicate that nothing cleans up.
 func (npc *NetworkPolicyControllerIptables) ensureExplicitAccept() {
@@ -961,8 +886,8 @@ func (npc *NetworkPolicyControllerIptables) Cleanup() {
 
 	var emptySet map[string]bool
 	// Take a dump (iptables-save) of the current filter table for cleanupStaleRules() to work on
-	for ipFamily, iptablesSaveRestore := range npc.iptablesSaveRestore {
-		if err := iptablesSaveRestore.SaveInto("filter", npc.filterTableRules[ipFamily]); err != nil {
+	for ipFamily := range npc.iptablesSaveRestore {
+		if err := npc.saveFilterTable(ipFamily); err != nil {
 			klog.Errorf("error encountered attempting to list iptables rules for cleanup: %v", err)
 			return
 		}
