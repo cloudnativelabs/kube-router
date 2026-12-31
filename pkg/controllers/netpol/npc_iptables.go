@@ -220,39 +220,55 @@ func (npc *NetworkPolicyControllerIptables) fullPolicySync() error {
 // leadingRules returns the rules that belong at the top of each chain, in order. The comments here are frozen: they
 // are hashed into the rule's ID and matched against live state, so rewording them churns every leading rule on
 // upgrade (see the note on ensureExplicitAccept).
-func (npc *NetworkPolicyControllerIptables) leadingRules(family v1core.IPFamily) map[string][]iptorder.Rule {
+func (npc *NetworkPolicyControllerIptables) leadingRules(family v1core.IPFamily) (map[string][]iptorder.Rule, error) {
 	rules := make(map[string][]iptorder.Rule, len(defaultChains)+1)
 	for builtinChain, customChain := range defaultChains {
-		rules[builtinChain] = []iptorder.Rule{iptorder.NewRule(builtinChain,
-			"-m", "comment", "--comment", "kube-router netpol", "-j", customChain)}
+		rule, err := iptorder.NewRule(builtinChain,
+			"-m", "comment", "--comment", "kube-router netpol", "-j", customChain)
+		if err != nil {
+			return nil, err
+		}
+		rules[builtinChain] = []iptorder.Rule{rule}
 	}
 
-	addInputRule := func(ruleSpec ...string) {
-		rule := iptorder.NewRule(kubeInputChainName, ruleSpec...)
+	addInputRule := func(ruleSpec ...string) error {
+		rule, err := iptorder.NewRule(kubeInputChainName, ruleSpec...)
+		if err != nil {
+			return err
+		}
 		// The same range can be configured more than once
 		if !slices.Contains(rules[kubeInputChainName], rule) {
 			rules[kubeInputChainName] = append(rules[kubeInputChainName], rule)
 		}
+		return nil
 	}
 	for _, clusterIPRange := range npc.ipRanges.ClusterIPRanges(family) {
-		addInputRule("-m", "comment", "--comment", "allow traffic to primary/secondary cluster IP range",
-			"-d", clusterIPRange.String(), "-j", "RETURN")
+		if err := addInputRule("-m", "comment", "--comment", "allow traffic to primary/secondary cluster IP range",
+			"-d", clusterIPRange.String(), "-j", "RETURN"); err != nil {
+			return nil, err
+		}
 	}
 	for _, protocol := range []string{"tcp", "udp", "sctp"} {
-		addInputRule("-p", protocol, "-m", "comment", "--comment",
+		if err := addInputRule("-p", protocol, "-m", "comment", "--comment",
 			"allow LOCAL "+strings.ToUpper(protocol)+" traffic to node ports", "-m", "addrtype", "--dst-type", "LOCAL",
-			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN")
+			"-m", "multiport", "--dports", npc.serviceNodePortRange, "-j", "RETURN"); err != nil {
+			return nil, err
+		}
 	}
 	for _, externalIPRange := range npc.ipRanges.ExternalIPRanges(family) {
-		addInputRule("-m", "comment", "--comment", "allow traffic to external IP range: "+externalIPRange.String(),
-			"-d", externalIPRange.String(), "-j", "RETURN")
+		if err := addInputRule("-m", "comment", "--comment", "allow traffic to external IP range: "+externalIPRange.String(),
+			"-d", externalIPRange.String(), "-j", "RETURN"); err != nil {
+			return nil, err
+		}
 	}
 	for _, loadBalancerIPRange := range npc.ipRanges.LoadBalancerIPRanges(family) {
-		addInputRule("-m", "comment", "--comment",
+		if err := addInputRule("-m", "comment", "--comment",
 			"allow traffic to load balancer IP range: "+loadBalancerIPRange.String(),
-			"-d", loadBalancerIPRange.String(), "-j", "RETURN")
+			"-d", loadBalancerIPRange.String(), "-j", "RETURN"); err != nil {
+			return nil, err
+		}
 	}
-	return rules
+	return rules, nil
 }
 
 // Creates custom chains KUBE-ROUTER-INPUT, KUBE-ROUTER-FORWARD, KUBE-ROUTER-OUTPUT
@@ -281,8 +297,12 @@ func (npc *NetworkPolicyControllerIptables) ensureTopLevelChains() error {
 }
 
 func (npc *NetworkPolicyControllerIptables) ensureTopLevelChainsForFamily(family v1core.IPFamily) error {
+	rules, err := npc.leadingRules(family)
+	if err != nil {
+		return fmt.Errorf("building leading rules: %w", err)
+	}
 	leading := iptorder.Leading{Table: "filter", Chains: slices.Collect(maps.Values(defaultChains)),
-		Rules: npc.leadingRules(family)}
+		Rules: rules}
 	var saveErr error
 	changed, err := leading.Ensure(func() (string, error) {
 		if saveErr = npc.saveFilterTable(family); saveErr != nil {
@@ -306,6 +326,7 @@ func (npc *NetworkPolicyControllerIptables) saveFilterTable(family v1core.IPFami
 	saveStart := time.Now()
 	err := npc.iptablesSaveRestore[family].SaveInto("filter", npc.filterTableRules[family])
 	saveEndTime := time.Since(saveStart)
+	// Each SaveInto contributes one observation, including failed attempts and the refresh after a restore.
 	if npc.MetricsEnabled {
 		//nolint:exhaustive // we don't need exhaustive searching for IP Families
 		switch family {

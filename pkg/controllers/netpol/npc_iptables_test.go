@@ -449,7 +449,9 @@ func tLeadingRules(t *testing.T) map[string][]iptorder.Rule {
 	require.NoError(t, err)
 	npc := &NetworkPolicyControllerIptables{NetworkPolicyControllerBase: &NetworkPolicyControllerBase{
 		ipRanges: ranges, serviceNodePortRange: "30000:32767"}}
-	return npc.leadingRules(v1.IPv4Protocol)
+	rules, err := npc.leadingRules(v1.IPv4Protocol)
+	require.NoError(t, err)
+	return rules
 }
 
 // tLeadingSave has all of tLeadingRules in place. The rules and their IDs come from a real node, if they stop

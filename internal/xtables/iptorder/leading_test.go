@@ -59,12 +59,29 @@ func testLeading() Leading {
 
 func TestNewRule(t *testing.T) {
 	spec := []string{"-m", "comment", "--comment", "kube-router netpol", "-j", "KUBE-ROUTER-FORWARD"}
-	rule := NewRule("FORWARD", spec...)
+	rule, err := NewRule("FORWARD", spec...)
+	require.NoError(t, err)
 	// This ID is on live nodes, so it can't change
 	assert.Equal(t, `-m comment --comment "kube-router netpol - TEMCG2JMHZYE7H7T" -j KUBE-ROUTER-FORWARD`, rule.Spec)
 	assert.Equal(t, ` --comment "kube-router netpol - TEMCG2JMHZYE7H7T" `, rule.ID)
 	assert.Equal(t, "kube-router netpol", spec[3], "the caller's ruleSpec shouldn't change")
-	assert.NotEqual(t, rule.ID, NewRule("INPUT", spec...).ID, "the chain is a part of the ID")
+	input, err := NewRule("INPUT", spec...)
+	require.NoError(t, err)
+	assert.NotEqual(t, rule.ID, input.ID, "the chain is a part of the ID")
+}
+
+func TestNewRuleInvalidComment(t *testing.T) {
+	for name, spec := range map[string][]string{
+		"missing flag":     {"-j", "RETURN"},
+		"missing argument": {"-m", "comment", "--comment"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rule, err := NewRule("FORWARD", spec...)
+			require.ErrorContains(t, err, "--comment")
+			assert.ErrorContains(t, err, "FORWARD")
+			assert.Equal(t, Rule{}, rule)
+		})
+	}
 }
 
 func TestLeadingEnsure(t *testing.T) {

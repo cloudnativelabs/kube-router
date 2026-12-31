@@ -188,19 +188,10 @@ func tNewController(t *testing.T, ipFamilies ...v1.IPFamily) *NetworkPolicyContr
 	return npc
 }
 
-// tForwardRuleWriter lets the test prepend a foreign rule at the write boundary of either implementation.
+// tForwardRuleWriter lets the test prepend a foreign rule just before restoring the FORWARD jump.
 type tForwardRuleWriter struct {
-	utils.IPTablesHandler
 	utils.IPTablesSaveRestorer
 	prepend func()
-}
-
-func (w tForwardRuleWriter) Insert(table, chain string, pos int, spec ...string) error {
-	err := w.IPTablesHandler.Insert(table, chain, pos, spec...)
-	if err == nil && chain == "FORWARD" {
-		w.prepend()
-	}
-	return err
 }
 
 func (w tForwardRuleWriter) Restore(table string, payload []byte) error {
@@ -266,13 +257,12 @@ func tCheckPositionedForwardJump(t *testing.T, backend string, family v1.IPFamil
 	require.NoError(t, restorer.Restore("filter", []byte(declarations+strings.Join(initial, "\n")+"\nCOMMIT\n")))
 
 	writes := 0
-	writer := tForwardRuleWriter{IPTablesHandler: handler, IPTablesSaveRestorer: restorer, prepend: func() {
+	npc.iptablesSaveRestore[family] = tForwardRuleWriter{IPTablesSaveRestorer: restorer, prepend: func() {
 		writes++
 		if prepend && writes == 1 {
 			require.NoError(t, handler.Insert("filter", "FORWARD", 1, "-j", "KUBE-PROXY-FIREWALL"))
 		}
 	}}
-	npc.iptablesCmdHandlers[family], npc.iptablesSaveRestore[family] = writer, writer
 	for range 2 {
 		require.NoError(t, npc.ensureTopLevelChains())
 		rules, err := handler.List("filter", "FORWARD")
