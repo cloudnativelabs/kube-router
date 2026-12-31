@@ -34,17 +34,21 @@ type Rule struct {
 }
 
 // NewRule returns ruleSpec with an ID added to its comment, which is a hash of the chain and the rest of the rule.
-// ruleSpec has to have a comment.
+// NewRule returns an error if ruleSpec lacks --comment or its argument.
 //
 // IMPORTANT: this is how we find rules that an older version left behind, so changing how the ID is built or anything
 // in an existing ruleSpec leaves the old rule in place on upgrade.
-func NewRule(chain string, ruleSpec ...string) Rule {
+func NewRule(chain string, ruleSpec ...string) (Rule, error) {
+	flagIndex := slices.Index(ruleSpec, "--comment")
+	if flagIndex < 0 || flagIndex+1 >= len(ruleSpec) {
+		return Rule{}, fmt.Errorf("rule for chain %s requires --comment followed by an argument", chain)
+	}
+	commentIndex := flagIndex + 1
 	hash := sha256.Sum256([]byte(chain + strings.Join(ruleSpec, "")))
-	commentIndex := slices.Index(ruleSpec, "--comment") + 1
 	comment := strconv.Quote(ruleSpec[commentIndex] + " - " + base32.StdEncoding.EncodeToString(hash[:])[:16])
 	ruleSpec = slices.Clone(ruleSpec)
 	ruleSpec[commentIndex] = comment
-	return Rule{Spec: strings.Join(ruleSpec, " "), ID: " --comment " + comment + " "}
+	return Rule{Spec: strings.Join(ruleSpec, " "), ID: " --comment " + comment + " "}, nil
 }
 
 func (r Rule) matches(savedRule string) bool {
