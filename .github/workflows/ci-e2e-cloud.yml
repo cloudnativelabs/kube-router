@@ -124,7 +124,7 @@ jobs:
         done
 
     - name: Assume the integration role
-      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
       with:
         role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
         role-session-name: e2e-cloud-${{ github.run_id }}-ecr
@@ -200,7 +200,7 @@ jobs:
         path: ${{ runner.temp }}
 
     - name: Assume the integration role
-      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
       with:
         role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
         role-session-name: e2e-cloud-${{ github.run_id }}-push
@@ -322,7 +322,7 @@ jobs:
     # it to succeed, and every later phase refuses a bad dispatch input the same way install-tools did.
     - name: Assume the integration role
       if: ${{ !cancelled() }}
-      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
       with:
         role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
         role-session-name: e2e-cloud-${{ github.run_id }}-${{ matrix.backend }}
@@ -433,7 +433,7 @@ jobs:
 
     - name: Assume the integration role
       if: ${{ always() }}
-      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
       with:
         role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
         role-session-name: e2e-cloud-${{ github.run_id }}-${{ matrix.backend }}-down
@@ -482,7 +482,7 @@ jobs:
 
     - name: Assume the integration role
       if: ${{ always() }}
-      uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739  # v6.3.3
       with:
         role-to-assume: arn:aws:iam::696277998595:role/kube-router-integration
         role-session-name: e2e-cloud-${{ github.run_id }}-index
