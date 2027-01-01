@@ -76,6 +76,7 @@ type KubeRouterConfig struct {
 	MetricsPort                    uint16
 	MetricsAddr                    string
 	NetPolDefaultDeny              bool
+	NetPolDeferAccept              bool
 	NodePortBindOnAllIP            bool
 	NodePortRange                  string
 	OverlayType                    string
@@ -235,6 +236,10 @@ func (s *KubeRouterConfig) AddFlags(fs *pflag.FlagSet) {
 		"interfaces)")
 	fs.BoolVar(&s.NetPolDefaultDeny, "netpol-default-deny", false,
 		"Default policy to use for pods to have before NetworkPolicy is applied")
+	fs.BoolVar(&s.NetPolDeferAccept, "netpol-defer-accept", false,
+		"Accept policy-compliant traffic in INPUT/FORWARD/OUTPUT after the last jump to a KUBE-* chain instead of "+
+			"inside kube-router's chains, so later chains such as kube-proxy's can still reject it "+
+			"(iptables backend only)")
 	fs.BoolVar(&s.NodePortBindOnAllIP, "nodeport-bindon-all-ip", false,
 		"For service of NodePort type create IPVS service that listens on all IP's of the node.")
 	fs.BoolVar(&s.FullMeshMode, "nodes-full-mesh", true,

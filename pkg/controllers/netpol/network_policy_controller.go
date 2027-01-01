@@ -98,6 +98,7 @@ type NetworkPolicyControllerBase struct {
 	fullSyncRequestChan chan struct{}
 	ipsetMutex          *sync.Mutex
 	defaultDeny         bool
+	deferAccept         bool
 	podCIDRs            map[v1core.IPFamily][]string
 
 	podLister cache.Indexer
@@ -245,6 +246,7 @@ func NewNetworkPolicyController(clientset kubernetes.Interface,
 	}
 
 	npcBase.defaultDeny = config.NetPolDefaultDeny
+	npcBase.deferAccept = config.NetPolDeferAccept
 
 	podIPv4CIDRs, podIPv6CIDRs, err := utils.GetPodCIDRsFromNodeSpecDualStack(node)
 	if err != nil {
