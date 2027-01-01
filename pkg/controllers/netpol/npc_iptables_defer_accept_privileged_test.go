@@ -3,6 +3,7 @@
 package netpol
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -85,6 +86,12 @@ var tDeferFlows = []struct {
 	{"counterexample", tFlowCounterexample},
 	{"default-deny", tFlowDefaultDeny},
 	{"host-default-deny", tFlowHostDefaultDeny},
+	{"race: prepend before the first insert", tFlowRaceFirstInsert},
+	{"race: prepend while in place or moving", tFlowRacePlaced},
+	{"race: foreign rule deleted", tFlowRaceForeignDelete},
+	{"race: our rule deleted", tFlowRaceOwnDelete},
+	{"race: change on both attempts", tFlowRacePersistent},
+	{"lookalikes", tFlowLookalikes},
 }
 
 // TestPrivilegedDeferAccept runs tDeferFlows against the kernel, for both backends and IP families.
@@ -297,6 +304,127 @@ func tFlowDefaultDeny(f *tDeferFixture) {
 				f.dump()
 			}
 		}
+	}
+}
+
+// tFlowRaceFirstInsert prepends a KUBE jump after the save that the first insert is based on.
+func tFlowRaceFirstInsert(f *tDeferFixture) {
+	f.seed(nil)
+	npc := f.start(nil, true, false)
+
+	f.placeAfter(npc, func() { f.prepend("KUBE-NEW") })
+	f.assertLabels("FORWARD", []string{"KUBE-NEW", "KUBE-ROUTER-FORWARD", "KUBE-PROXY-FIREWALL", "KUBE-FORWARD",
+		"KUBE-SERVICES", tDeferOurs, "DROP", "ACCEPT"})
+	f.assertSettles(npc, []string{"KUBE-ROUTER-FORWARD", "KUBE-NEW", "KUBE-PROXY-FIREWALL", "KUBE-FORWARD",
+		"KUBE-SERVICES", tDeferOurs, "DROP", "ACCEPT"})
+}
+
+// tFlowRacePlaced prepends after the save of a placed ACCEPT, then of one that a new KUBE jump below must move.
+func tFlowRacePlaced(f *tDeferFixture) {
+	f.seed(nil)
+	rec := &tWriteRecorder{}
+	npc := f.start(rec, true, false)
+	f.sync(npc)
+	f.assertPlaced()
+
+	if f.step("in place") {
+		rec.builtin = nil
+		f.placeAfter(npc, func() { f.prepend("KUBE-P0") })
+		assert.Empty(f.t, rec.builtin, "an ACCEPT in place was rewritten")
+		f.assertLabels("FORWARD", []string{"KUBE-P0", "KUBE-ROUTER-FORWARD", "KUBE-PROXY-FIREWALL", "KUBE-FORWARD",
+			"KUBE-SERVICES", tDeferOurs, "DROP", "ACCEPT"})
+	}
+
+	if f.step("moving") {
+		require.NoError(f.t, f.ipt.NewChain("filter", "KUBE-LATE"))
+		require.NoError(f.t, f.ipt.Insert("filter", "FORWARD", slices.Index(f.labels("FORWARD"), tDeferOurs)+2,
+			"-j", "KUBE-LATE"))
+		f.placeAfter(npc, func() { f.prepend("KUBE-P1") })
+		f.assertLabels("FORWARD", []string{"KUBE-P1", "KUBE-P0", "KUBE-ROUTER-FORWARD", "KUBE-PROXY-FIREWALL",
+			"KUBE-FORWARD", "KUBE-SERVICES", "KUBE-LATE", tDeferOurs, "DROP", "ACCEPT"})
+	}
+
+	if f.step("settles") {
+		f.assertSettles(npc, []string{"KUBE-ROUTER-FORWARD", "KUBE-P1", "KUBE-P0", "KUBE-PROXY-FIREWALL",
+			"KUBE-FORWARD", "KUBE-SERVICES", "KUBE-LATE", tDeferOurs, "DROP", "ACCEPT"})
+	}
+}
+
+// tFlowRaceForeignDelete removes a rule above KUBE-SERVICES after the save; the ACCEPT must not land after DROP.
+func tFlowRaceForeignDelete(f *tDeferFixture) {
+	foreign := []string{"-m", "comment", "--comment", "foreign", "-j", "ACCEPT"}
+	f.seed(map[string][]string{"FORWARD": {strings.Join(foreign, " "), "-j KUBE-SERVICES", tHostTerminal}})
+	npc := f.start(nil, true, false)
+
+	f.placeAfter(npc, func() { require.NoError(f.t, f.ipt.Delete("filter", "FORWARD", foreign...)) })
+	want := []string{"KUBE-ROUTER-FORWARD", "KUBE-SERVICES", tDeferOurs, "DROP"}
+	f.assertLabels("FORWARD", want)
+	f.assertSettles(npc, want)
+}
+
+// tFlowRaceOwnDelete removes the ACCEPT after the save, which makes the write that moves it fail.
+func tFlowRaceOwnDelete(f *tDeferFixture) {
+	f.seed(nil)
+	npc := f.start(nil, true, false)
+	f.sync(npc)
+	require.NoError(f.t, f.ipt.NewChain("filter", "KUBE-LATE"))
+	require.NoError(f.t, f.ipt.Insert("filter", "FORWARD", slices.Index(f.labels("FORWARD"), tDeferOurs)+2,
+		"-j", "KUBE-LATE"))
+
+	f.placeAfter(npc, func() { f.restore("-D FORWARD " + tDeferAcceptSpec(f.t, "FORWARD") + "\n") })
+	f.assertLabels("FORWARD", []string{"KUBE-ROUTER-FORWARD", "KUBE-PROXY-FIREWALL", "KUBE-FORWARD", "KUBE-SERVICES",
+		"KUBE-LATE", tDeferOurs, "DROP", "ACCEPT"})
+}
+
+// tFlowRacePersistent prepends before both writes of a sync, which keeps the inline ACCEPT; the next sync recovers.
+func tFlowRacePersistent(f *tDeferFixture) {
+	f.seed(nil)
+	npc := f.start(nil, true, false)
+	writes := 0
+	f.beforeWrite(npc, func() {
+		if writes++; writes <= 2 {
+			f.prepend(fmt.Sprintf("KUBE-P%d", writes))
+		}
+	})
+
+	f.sync(npc)
+	assert.Equal(f.t, 2, writes, "writes of the deferred ACCEPT to FORWARD")
+	f.assertLabels("FORWARD", []string{"KUBE-P2", "KUBE-P1", "KUBE-ROUTER-FORWARD", "KUBE-PROXY-FIREWALL",
+		"KUBE-FORWARD", tDeferOurs, "KUBE-SERVICES", "DROP", "ACCEPT"})
+	for _, chain := range tBuiltinChains {
+		labels := f.labels(defaultChains[chain.name])
+		assert.Equal(f.t, tDeferInline, labels[len(labels)-1], "the inline ACCEPT in %s", defaultChains[chain.name])
+	}
+
+	f.assertSettles(npc, []string{"KUBE-ROUTER-FORWARD", "KUBE-P2", "KUBE-P1", "KUBE-PROXY-FIREWALL", "KUBE-FORWARD",
+		"KUBE-SERVICES", tDeferOurs, "DROP", "ACCEPT"})
+	for _, chain := range tBuiltinChains {
+		assert.NotContains(f.t, f.labels(defaultChains[chain.name]), tDeferInline, "inline ACCEPT in %s",
+			defaultChains[chain.name])
+	}
+}
+
+// tFlowLookalikes seeds rules that share our comment but not our id: enable, disable and Cleanup leave them alone.
+func tFlowLookalikes(f *tDeferFixture) {
+	const mark = ` -m mark --mark 0x20000/0x20000 -j ACCEPT`
+	lookalikes := []string{
+		`-m comment --comment "` + deferAcceptComment + ` - AAAAAAAAAAAAAAAA"` + mark,
+		`-p udp -m comment --comment "` + deferAcceptComment + ` - BBBBBBBBBBBBBBBB"` + mark,
+	}
+	f.seed(map[string][]string{"FORWARD": append(slices.Clone(tBuiltinChains[1].seed), lookalikes...)})
+	placed := append(slices.Clone(tBuiltinChains[1].placed), tDeferLookalike, tDeferLookalike)
+
+	if f.step("enable") {
+		f.sync(f.start(nil, true, false))
+		f.assertLabels("FORWARD", placed)
+	}
+	if f.step("disable") {
+		f.sync(f.start(nil, false, false))
+		f.assertLabels("FORWARD", tWithout(placed, tDeferOurs))
+	}
+	if f.step("Cleanup") {
+		f.start(nil, false, false).Cleanup()
+		f.assertLabels("FORWARD", tWithout(tWithout(placed, tDeferOurs), "KUBE-ROUTER-FORWARD"))
 	}
 }
 
@@ -648,4 +776,53 @@ func tCountPrefix(lines []string, prefix string) int {
 		}
 	}
 	return count
+}
+
+// tRaceWriter runs change right before the controller writes the deferred ACCEPT to FORWARD
+type tRaceWriter struct {
+	utils.IPTablesSaveRestorer
+	change func()
+}
+
+func (w tRaceWriter) Restore(table string, payload []byte) error {
+	if strings.Contains(string(payload), "\n-I FORWARD ") && strings.Contains(string(payload), deferAcceptComment) {
+		w.change()
+	}
+	return w.IPTablesSaveRestorer.Restore(table, payload)
+}
+
+func (f *tDeferFixture) beforeWrite(npc *NetworkPolicyControllerIptables, change func()) {
+	npc.iptablesSaveRestore[f.family] = tRaceWriter{npc.iptablesSaveRestore[f.family], change}
+}
+
+// placeAfter places the ACCEPT the way a sync does, from a table that was saved right before change
+func (f *tDeferFixture) placeAfter(npc *NetworkPolicyControllerIptables, change func()) {
+	f.t.Helper()
+	require.NoError(f.t, npc.saveFilterTable(f.family))
+	change()
+	require.NoError(f.t, npc.ensureDeferredAccept(f.family))
+}
+
+// prepend puts a jump to a new KUBE chain at the top of FORWARD, as kube-proxy does
+func (f *tDeferFixture) prepend(chain string) {
+	require.NoError(f.t, f.ipt.NewChain("filter", chain))
+	require.NoError(f.t, f.ipt.Insert("filter", "FORWARD", 1, "-j", chain))
+}
+
+// assertSettles runs a full sync, which puts the router jump back on top, then checks that the next one writes nothing.
+func (f *tDeferFixture) assertSettles(npc *NetworkPolicyControllerIptables, forward []string) {
+	f.t.Helper()
+	f.sync(npc)
+	rec := &tWriteRecorder{}
+	w := tRecordingWriter{IPTablesHandler: npc.iptablesCmdHandlers[f.family],
+		IPTablesSaveRestorer: npc.iptablesSaveRestore[f.family], rec: rec}
+	npc.iptablesCmdHandlers[f.family], npc.iptablesSaveRestore[f.family] = w, w
+	f.sync(npc)
+	assert.Empty(f.t, rec.builtin, "a stable sync wrote to the built-in chains")
+	f.assertLabels("FORWARD", forward)
+	for _, chain := range tBuiltinChains {
+		if chain.name != "FORWARD" {
+			f.assertLabels(chain.name, chain.placed)
+		}
+	}
 }
